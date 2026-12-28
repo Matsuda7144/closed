@@ -1,0 +1,115 @@
+//! ノード設定（プライバシーモード・リレー設定・リソース上限）。
+
+use std::time::Duration;
+
+use thiserror::Error;
+
+/// IP 保護モード（ADR-0002）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivacyMode {
+    /// 標準モード：UDP ホールパンチングによる直接 P2P を優先し、不可時のみリレーへフォールバック。
+    Standard,
+    /// IP 秘匿モード：`clear_ip_transports()` で直接 IP を無効化し、ブラインドリレー経由のみで通信。
+    RelayOnly,
+}
+
+/// `iroh` のリレーサーバー設定。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelaySetting {
+    /// `iroh` 標準（number0）の公開リレーとディスカバリを利用する。
+    DefaultN0,
+    /// 自前または指定 URL の `iroh-relay` のみを利用する。
+    Custom(String),
+    /// リレーを完全に無効化する（主にローカルテスト用）。
+    Disabled,
+}
+
+/// 設定検証エラー。
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("PrivacyMode::RelayOnly では RelaySetting::Disabled を指定できません")]
+    RelayOnlyWithoutRelay,
+
+    #[error("カスタムリレー URL が不正です: {0}")]
+    InvalidRelayUrl(String),
+}
+
+/// 配信／中継／視聴ノードの共通設定。
+#[derive(Debug, Clone)]
+pub struct NodeConfig {
+    /// 2 段階 IP 保護モード。
+    pub privacy: PrivacyMode,
+    /// リレーサーバー設定。
+    pub relay: RelaySetting,
+    /// 同時に受け入れる最大下流子ピア数（0 = 視聴のみ、1 以上 = リレー可能）。
+    pub max_children: usize,
+    /// 途中参加（Late Join）用に保持するトラックあたりの最大 Group 数。
+    pub group_cache_capacity: usize,
+    /// 各子ピアへの有界送信キュー容量（古い Video Group は上書き破棄される）。
+    pub child_queue_capacity: usize,
+    /// 途中参加時に送出する直近チャット履歴の最大件数。
+    pub chat_history_capacity: usize,
+    /// `Redirect` を自動追従する最大回数。
+    pub max_redirects: usize,
+    /// ハンドシェイクタイムアウト。
+    pub handshake_timeout: Duration,
+    /// `PeerHints` の定期送信間隔。
+    pub hint_interval: Duration,
+    /// 決定論的テスト専用：Group 内の各 `MediaObject` 送信間に挟む任意待機（通常運用は `None`）。
+    pub test_object_pacing: Option<Duration>,
+}
+
+impl Default for NodeConfig {
+    fn default() -> Self {
+        Self {
+            privacy: PrivacyMode::Standard,
+            relay: RelaySetting::DefaultN0,
+            max_children: 4,
+            group_cache_capacity: 2,
+            child_queue_capacity: 8,
+            chat_history_capacity: 32,
+            max_redirects: 8,
+            handshake_timeout: Duration::from_secs(10),
+            hint_interval: Duration::from_secs(5),
+            test_object_pacing: None,
+        }
+    }
+}
+
+impl NodeConfig {
+    /// 設定の整合性を検証する。
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.privacy == PrivacyMode::RelayOnly && self.relay == RelaySetting::Disabled {
+            return Err(ConfigError::RelayOnlyWithoutRelay);
+        }
+        if let RelaySetting::Custom(url_str) = &self.relay {
+            let parsed = url::Url::parse(url_str)
+                .map_err(|e| ConfigError::InvalidRelayUrl(e.to_string()))?;
+            if matches!(
+                parsed.host(),
+                Some(url::Host::Ipv4(_) | url::Host::Ipv6(_))
+            ) {
+                return Err(ConfigError::InvalidRelayUrl(
+                    "生 IP アドレスを含むリレー URL は許可されていません".into(),
+                ));
+            }
+            let is_https = parsed.scheme() == "https";
+            let is_local_http =
+                parsed.scheme() == "http" && parsed.host_str() == Some("localhost");
+            if !is_https && !is_local_http {
+                return Err(ConfigError::InvalidRelayUrl(
+                    "https://（または開発用 http://localhost）スキームが必要です".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// このノードの `RelaySetting` から公開してよいカスタムリレー URL を返す。
+    pub fn advertised_relay_url(&self) -> Option<String> {
+        match &self.relay {
+            RelaySetting::Custom(url) => Some(url.clone()),
+            _ => None,
+        }
+    }
+}

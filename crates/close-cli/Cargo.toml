@@ -1,0 +1,15 @@
+[package]
+name = "close-cli"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+close-protocol = { path = "../close-protocol" }
+close-node = { path = "../close-node" }
+iroh.workspace = true
+tokio.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true

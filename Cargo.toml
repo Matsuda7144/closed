@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/close-protocol",
+    "crates/close-node",
+    "crates/close-cli",
+    "crates/close-ffi",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+iroh = "1.7.0"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+postcard = { version = "1", features = ["use-std"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand = "0.8"
+blake3 = "1"
+data-encoding = "2"
+thiserror = "2"
+anyhow = "1"
+url = "2"
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -1,0 +1,39 @@
+# Rust
+target/
+# ワークスペースにバイナリ（close-cli / close-ffi）を含むため Cargo.lock は原則追跡する方針。
+# ライブラリ単体で公開する場合のみ見直す。
+**/*.rs.bk
+*.pdb
+
+# .NET / Visual Studio
+bin/
+obj/
+.vs/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+TestResults/
+artifacts/
+
+# ビルド済みネイティブ DLL 配置先（再現ビルドから生成）
+apps/Closed.Windows/runtimes/
+
+# 環境・ローカル設定・秘密鍵
+.env
+.env.*
+*.pem
+*.key
+*.secret
+
+# 一時録画・ログ・OS / エディタ
+*.flv
+*.mp4
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+.idea/
