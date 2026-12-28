@@ -23,6 +23,7 @@ fn local_config(max_children: usize) -> NodeConfig {
         handshake_timeout: Duration::from_secs(5),
         hint_interval: Duration::from_secs(1),
         test_object_pacing: None,
+        ..NodeConfig::default()
     }
 }
 

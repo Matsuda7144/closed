@@ -34,6 +34,11 @@ pub enum ConfigError {
     InvalidRelayUrl(String),
 }
 
+/// 途中参加用に保持する映像 GOP キャッシュの既定最大バイト数（16 MiB）。
+pub const DEFAULT_VIDEO_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// 子ピア送信タスクの映像 `pending` キュー既定最大バイト数（キャッシュ上限の 2 倍 = 32 MiB）。
+pub const DEFAULT_CHILD_VIDEO_PENDING_MAX_BYTES: usize = 32 * 1024 * 1024;
+
 /// 配信／中継／視聴ノードの共通設定。
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
@@ -43,10 +48,14 @@ pub struct NodeConfig {
     pub relay: RelaySetting,
     /// 同時に受け入れる最大下流子ピア数（0 = 視聴のみ、1 以上 = リレー可能）。
     pub max_children: usize,
-    /// 途中参加（Late Join）用に保持するトラックあたりの最大 Group 数。
+    /// 途中参加（Late Join）用に保持する非映像トラックあたりの最大 Group 数。
     pub group_cache_capacity: usize,
-    /// 各子ピアへの有界送信キュー容量（古い Video Group は上書き破棄される）。
+    /// 途中参加用に保持する映像トラック 1 GOP あたりの最大バイト数。
+    pub video_cache_max_bytes: usize,
+    /// 各子ピアへの有界送信キュー容量（映像チャネルは最低 256 件を確保）。
     pub child_queue_capacity: usize,
+    /// 各子ピアの映像送信 `pending` バッファ最大バイト数。
+    pub child_video_pending_max_bytes: usize,
     /// 途中参加時に送出する直近チャット履歴の最大件数。
     pub chat_history_capacity: usize,
     /// `Redirect` を自動追従する最大回数。
@@ -66,7 +75,9 @@ impl Default for NodeConfig {
             relay: RelaySetting::DefaultN0,
             max_children: 4,
             group_cache_capacity: 2,
+            video_cache_max_bytes: DEFAULT_VIDEO_CACHE_MAX_BYTES,
             child_queue_capacity: 8,
+            child_video_pending_max_bytes: DEFAULT_CHILD_VIDEO_PENDING_MAX_BYTES,
             chat_history_capacity: 32,
             max_redirects: 8,
             handshake_timeout: Duration::from_secs(10),

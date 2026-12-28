@@ -9,7 +9,10 @@ pub mod publisher;
 pub mod subscriber;
 pub mod wire;
 
-pub use config::{ConfigError, NodeConfig, PrivacyMode, RelaySetting};
+pub use config::{
+    ConfigError, DEFAULT_CHILD_VIDEO_PENDING_MAX_BYTES, DEFAULT_VIDEO_CACHE_MAX_BYTES, NodeConfig,
+    PrivacyMode, RelaySetting,
+};
 pub use endpoint::{
     bind_endpoint, endpoint_has_advertised_ip_addrs, endpoint_id_to_peer_id,
     peer_id_to_endpoint_id, summarize_connection_paths,

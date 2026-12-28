@@ -66,11 +66,12 @@ impl SubscriberNode {
         let channel_id = ticket.channel_id;
         let initial_entry = ticket.initial_entry();
 
-        let children = ChildRegistry::new(
+        let children = ChildRegistry::with_video_cache_bytes(
             config.max_children,
             config.child_queue_capacity,
             config.group_cache_capacity,
             config.chat_history_capacity,
+            config.video_cache_max_bytes,
         );
 
         let (events_tx, initial_events_rx) = broadcast::channel(256);
@@ -96,7 +97,7 @@ impl SubscriberNode {
             chats_delivered: Arc::new(AtomicU64::new(0)),
             security_violations: Arc::new(AtomicU64::new(0)),
             seen_chat_seqs: Arc::new(RwLock::new(BoundedSeqSet::new(4096))),
-            latest_video_seq: Arc::new(RwLock::new(HashMap::new())),
+            latest_keyframe_seq: Arc::new(RwLock::new(HashMap::new())),
             hints: Arc::new(RwLock::new(HashMap::new())),
             banned_peers: Arc::new(RwLock::new(HashSet::new())),
             relay_rate_limiter: std::sync::Mutex::new(ChatRateLimiter::new()),
@@ -191,7 +192,7 @@ struct SubscriberState {
     chats_delivered: Arc<AtomicU64>,
     security_violations: Arc<AtomicU64>,
     seen_chat_seqs: Arc<RwLock<BoundedSeqSet>>,
-    latest_video_seq: Arc<RwLock<HashMap<u16, u64>>>,
+    latest_keyframe_seq: Arc<RwLock<HashMap<u16, u64>>>,
     hints: Arc<RwLock<HashMap<PeerId, PeerHint>>>,
     banned_peers: Arc<RwLock<HashSet<PeerId>>>,
     relay_rate_limiter: std::sync::Mutex<ChatRateLimiter>,
@@ -752,7 +753,8 @@ async fn run_connected_session(
     let reorder: Arc<tokio::sync::Mutex<HashMap<u16, TrackReorder>>> =
         Arc::new(tokio::sync::Mutex::new(HashMap::new()));
 
-    // リオーダーバッファ内の欠番滞留を 50ms 上限で解放する定期フラッシュタスク
+    // リオーダーバッファ内の欠番滞留を解放する定期フラッシュタスク
+    // Video は QUIC 再送（初期 PTO 333ms+）を許容する 1000ms、Audio 等は低遅延優先の 200ms とする。
     let flush_reorder = reorder.clone();
     let flush_state = state.clone();
     let reorder_flush_task = AbortOnDrop(tokio::spawn(async move {
@@ -764,7 +766,12 @@ async fn run_connected_session(
                 let mut map = flush_reorder.lock().await;
                 let mut out = Vec::new();
                 for track in map.values_mut() {
-                    out.extend(track.flush_stale(Duration::from_millis(50)));
+                    let max_wait = if track.is_video() {
+                        Duration::from_millis(1000)
+                    } else {
+                        Duration::from_millis(200)
+                    };
+                    out.extend(track.flush_stale(max_wait));
                 }
                 out
             };
@@ -803,7 +810,7 @@ async fn run_connected_session(
                         match recv_and_verify_group_with_latest(
                             &mut recv,
                             st.channel_id,
-                            &st.latest_video_seq,
+                            &st.latest_keyframe_seq,
                         )
                         .await
                         {
@@ -816,9 +823,10 @@ async fn run_connected_session(
                                     {
                                         Vec::new()
                                     } else {
+                                        let kind = group.header.kind;
                                         let track = map
                                             .entry(group.header.track_id)
-                                            .or_insert_with(TrackReorder::new);
+                                            .or_insert_with(|| TrackReorder::new(kind));
                                         track.push(group)
                                     }
                                 };
@@ -923,26 +931,41 @@ fn is_security_error(err: &anyhow::Error) -> bool {
 
 /// 並列受信された同一トラックの `Group` を厳密な `group_seq` 昇順へ整列する有界バッファ。
 ///
-/// `next_seq` の巻き戻しを一切許さないことで、バースト到着やキーフレーム先行到着時でも
-/// 後続 Group が滞留・デッドロックしないことを保証する。
+/// Video トラックでは GOP の完全性を最優先し、欠番やバッファ溢れ・期限超過が 1 つでも確定したら
+/// 同一 GOP の残りの差分チャンクをすべて破棄して次のキーフレーム先頭 Group まで待機する
+/// （破損した差分フレーム列をデコーダへ絶対に渡さない）。
 struct TrackReorder {
+    is_video: bool,
+    awaiting_keyframe: bool,
     next_seq: Option<u64>,
     buffered: BTreeMap<u64, Arc<crate::model::CompleteGroup>>,
     first_buffered_at: Option<Instant>,
 }
 
 impl TrackReorder {
-    const MAX_BUFFERED: usize = 16;
+    // 受信側の並列 UniStream 検証（最大 16 本）による到着順の前後で正常 GOP を誤破棄しないよう余裕を持たせる。
+    const MAX_BUFFERED: usize = 64;
 
-    fn new() -> Self {
+    fn new(kind: close_protocol::TrackKind) -> Self {
+        let is_video = kind == close_protocol::TrackKind::Video;
         Self {
+            is_video,
+            awaiting_keyframe: is_video,
             next_seq: None,
             buffered: BTreeMap::new(),
             first_buffered_at: None,
         }
     }
 
-    fn drain_contiguous(&mut self, start_seq: u64) -> (u64, Vec<Arc<crate::model::CompleteGroup>>) {
+    fn is_video(&self) -> bool {
+        self.is_video
+    }
+
+    fn drain_contiguous_at(
+        &mut self,
+        start_seq: u64,
+        now: Instant,
+    ) -> (u64, Vec<Arc<crate::model::CompleteGroup>>) {
         let mut ready = Vec::new();
         let mut cur = start_seq;
         while let Some(g) = self.buffered.remove(&cur) {
@@ -951,66 +974,67 @@ impl TrackReorder {
         }
         if self.buffered.is_empty() {
             self.first_buffered_at = None;
+        } else if !ready.is_empty() {
+            // 先頭が前進したため、現在の欠番待ち開始時刻をリセットして正常な並列到着での誤破棄を防ぐ。
+            self.first_buffered_at = Some(now);
         }
         (cur, ready)
     }
 
     fn push(&mut self, group: Arc<crate::model::CompleteGroup>) -> Vec<Arc<crate::model::CompleteGroup>> {
-        let seq = group.header.group_seq;
-        let is_video = group.header.kind == close_protocol::TrackKind::Video;
-        let is_video_kf = is_video && group.objects.first().is_some_and(|o| o.is_keyframe());
+        self.push_at(group, Instant::now())
+    }
 
+    fn push_at(
+        &mut self,
+        group: Arc<crate::model::CompleteGroup>,
+        now: Instant,
+    ) -> Vec<Arc<crate::model::CompleteGroup>> {
+        let seq = group.header.group_seq;
+        if self.is_video {
+            return self.push_video_at(seq, group, now);
+        }
+
+        // 非 Video（Audio 等）は従来通り連続昇順で送出し、滞留上限超過時は最古から進める。
         match self.next_seq {
             None => {
-                // Video はキーフレーム先頭、Audio 等は seq=1 到達時に即座に開始する。
-                let can_start_now = if is_video { is_video_kf } else { seq == 1 };
-                if can_start_now {
+                if seq == 1 {
                     self.buffered.retain(|k, _| *k > seq);
-                    let (next, mut rest) = self.drain_contiguous(seq.saturating_add(1));
+                    let (next, mut rest) = self.drain_contiguous_at(seq.saturating_add(1), now);
+                    self.first_buffered_at = if self.buffered.is_empty() {
+                        None
+                    } else {
+                        Some(now)
+                    };
                     self.next_seq = Some(next);
                     let mut ready = Vec::with_capacity(1 + rest.len());
                     ready.push(group);
                     ready.append(&mut rest);
                     return ready;
                 }
-
-                // 初回到着前に後続チャンクが先に完了した場合は短時間バッファして待機する。
                 if self.buffered.is_empty() {
-                    self.first_buffered_at = Some(Instant::now());
+                    self.first_buffered_at = Some(now);
                 }
                 self.buffered.insert(seq, group);
                 if self.buffered.len() > Self::MAX_BUFFERED {
-                    return self.force_advance_oldest();
+                    return self.force_advance_oldest_at(now);
                 }
                 Vec::new()
             }
             Some(expected) => {
-                // 巻き戻しは絶対禁止：既に送出済みの seq より古い Group はキーフレームでも破棄する。
                 if seq < expected {
                     return Vec::new();
                 }
-
-                // 新しい GOP のキーフレームが先行到着した場合は、欠番・旧 GOP を飛ばして最新へジャンプする。
-                if is_video_kf && seq > expected {
-                    self.buffered.retain(|k, _| *k > seq);
-                    let (next, mut rest) = self.drain_contiguous(seq.saturating_add(1));
-                    self.next_seq = Some(next);
-                    let mut ready = Vec::with_capacity(1 + rest.len());
-                    ready.push(group);
-                    ready.append(&mut rest);
-                    return ready;
-                }
-
                 if self.buffered.is_empty() {
-                    self.first_buffered_at = Some(Instant::now());
+                    self.first_buffered_at = Some(now);
                 }
                 self.buffered.insert(seq, group);
-
-                let (mut cur, mut ready) = self.drain_contiguous(expected);
+                let (mut cur, mut ready) = self.drain_contiguous_at(expected, now);
                 while self.buffered.len() > Self::MAX_BUFFERED {
                     if let Some((oldest_seq, oldest_group)) = self.buffered.pop_first() {
                         ready.push(oldest_group);
-                        let (next, mut rest) = self.drain_contiguous(oldest_seq.saturating_add(1));
+                        let (next, mut rest) =
+                            self.drain_contiguous_at(oldest_seq.saturating_add(1), now);
                         cur = next;
                         ready.append(&mut rest);
                     }
@@ -1024,28 +1048,144 @@ impl TrackReorder {
         }
     }
 
+    fn push_video_at(
+        &mut self,
+        seq: u64,
+        group: Arc<crate::model::CompleteGroup>,
+        now: Instant,
+    ) -> Vec<Arc<crate::model::CompleteGroup>> {
+        let is_kf = group.objects.first().is_some_and(|o| o.is_keyframe());
+
+        if let Some(expected) = self.next_seq {
+            // 巻き戻しは絶対禁止：既に送出・破棄済みの seq より古い Group はキーフレームでも破棄。
+            if seq < expected {
+                return Vec::new();
+            }
+        }
+
+        if is_kf {
+            // 新しい GOP のキーフレーム先頭が到着したら、旧 GOP の未送出欠番を捨てて即座に再開する。
+            self.awaiting_keyframe = false;
+            self.buffered.retain(|k, _| *k > seq);
+            let (next, mut rest) = self.drain_contiguous_at(seq.saturating_add(1), now);
+            self.first_buffered_at = if self.buffered.is_empty() {
+                None
+            } else {
+                Some(now)
+            };
+            self.next_seq = Some(next);
+            let mut ready = Vec::with_capacity(1 + rest.len());
+            ready.push(group);
+            ready.append(&mut rest);
+            return ready;
+        }
+
+        if self.awaiting_keyframe {
+            // 直後にキーフレームが順序逆転で届く可能性があるため有界一時バッファに保持する。
+            if self.buffered.is_empty() {
+                self.first_buffered_at = Some(now);
+            }
+            self.buffered.insert(seq, group);
+            if self.buffered.len() > Self::MAX_BUFFERED {
+                return self.discard_broken_video_gop_at(now);
+            }
+            return Vec::new();
+        }
+
+        // 健全な GOP 受信中（awaiting_keyframe == false なので next_seq は必ず Some）
+        let expected = self.next_seq.unwrap_or(seq);
+        if self.buffered.is_empty() {
+            self.first_buffered_at = Some(now);
+        }
+        self.buffered.insert(seq, group);
+        let (next, ready) = self.drain_contiguous_at(expected, now);
+        self.next_seq = Some(next);
+
+        if self.buffered.len() > Self::MAX_BUFFERED {
+            // 同一 GOP 内で欠番が確定したため、残りの差分を全破棄して次のキーフレームから再開する。
+            let mut out = ready;
+            out.extend(self.discard_broken_video_gop_at(now));
+            return out;
+        }
+        ready
+    }
+
+    fn discard_broken_video_gop_at(
+        &mut self,
+        now: Instant,
+    ) -> Vec<Arc<crate::model::CompleteGroup>> {
+        // バッファ内に既に次 GOP のキーフレームがあればそこから即復帰する。
+        let next_kf_seq = self
+            .buffered
+            .iter()
+            .find(|(_, g)| g.objects.first().is_some_and(|o| o.is_keyframe()))
+            .map(|(seq, _)| *seq);
+
+        if let Some(kf_seq) = next_kf_seq {
+            let kf_group = self.buffered.remove(&kf_seq).expect("kf_seq exists");
+            self.buffered.retain(|k, _| *k > kf_seq);
+            self.awaiting_keyframe = false;
+            let (next, mut rest) = self.drain_contiguous_at(kf_seq.saturating_add(1), now);
+            self.first_buffered_at = if self.buffered.is_empty() {
+                None
+            } else {
+                Some(now)
+            };
+            self.next_seq = Some(next);
+            let mut ready = Vec::with_capacity(1 + rest.len());
+            ready.push(kf_group);
+            ready.append(&mut rest);
+            return ready;
+        }
+
+        // キーフレームが存在しないため、同一 GOP の破損差分を全破棄し次キーフレームを待つ。
+        if let Some((&max_seq, _)) = self.buffered.last_key_value() {
+            let floor = max_seq.saturating_add(1);
+            self.next_seq = Some(self.next_seq.map_or(floor, |cur| cur.max(floor)));
+        }
+        self.buffered.clear();
+        self.first_buffered_at = None;
+        self.awaiting_keyframe = true;
+        Vec::new()
+    }
+
     fn flush_stale(&mut self, max_wait: Duration) -> Vec<Arc<crate::model::CompleteGroup>> {
+        self.flush_stale_at(max_wait, Instant::now())
+    }
+
+    fn flush_stale_at(
+        &mut self,
+        max_wait: Duration,
+        now: Instant,
+    ) -> Vec<Arc<crate::model::CompleteGroup>> {
         if self.buffered.is_empty() {
             return Vec::new();
         }
         let Some(started) = self.first_buffered_at else {
             return Vec::new();
         };
-        if started.elapsed() < max_wait {
+        if now.saturating_duration_since(started) < max_wait {
             return Vec::new();
         }
-        self.force_advance_oldest()
+        if self.is_video {
+            self.discard_broken_video_gop_at(now)
+        } else {
+            self.force_advance_oldest_at(now)
+        }
     }
 
-    fn force_advance_oldest(&mut self) -> Vec<Arc<crate::model::CompleteGroup>> {
+    fn force_advance_oldest_at(
+        &mut self,
+        now: Instant,
+    ) -> Vec<Arc<crate::model::CompleteGroup>> {
         let Some((oldest_seq, oldest_group)) = self.buffered.pop_first() else {
             self.first_buffered_at = None;
             return Vec::new();
         };
-        let (next, mut rest) = self.drain_contiguous(oldest_seq.saturating_add(1));
+        let (next, mut rest) = self.drain_contiguous_at(oldest_seq.saturating_add(1), now);
         self.next_seq = Some(next);
         if !self.buffered.is_empty() {
-            self.first_buffered_at = Some(Instant::now());
+            self.first_buffered_at = Some(now);
         }
         let mut ready = Vec::with_capacity(1 + rest.len());
         ready.push(oldest_group);
@@ -1133,6 +1273,10 @@ async fn handle_relay_downstream(
         return Ok(());
     };
 
+    // 登録直後にキャッシュを取得し、Welcome 送信中の割り込みによる境界重複ウィンドウを最小化する。
+    let initial_groups = state.children.cached_groups().await;
+    let initial_chats = state.children.cached_chats().await;
+
     let title = state.title.read().await.clone();
     let configs = state.configs.read().await.clone();
     let mut hints = state.children.peer_hints(Some(peer_id), MAX_PEER_HINTS).await;
@@ -1172,8 +1316,6 @@ async fn handle_relay_downstream(
     // ハンドシェイク完了後はスロットを即座に返却する。
     drop(handshake_permit);
 
-    let initial_groups = state.children.cached_groups().await;
-    let initial_chats = state.children.cached_chats().await;
     let writer = AbortOnDrop(spawn_child_writer(
         conn.clone(),
         ctrl_send,
@@ -1183,6 +1325,8 @@ async fn handle_relay_downstream(
         initial_groups,
         initial_chats,
         state.children.reset_counter(),
+        state.children.dropped_counter(),
+        state.config.child_video_pending_max_bytes,
         state.config.test_object_pacing,
     ));
 
@@ -1255,4 +1399,175 @@ async fn handle_relay_downstream(
     writer.abort();
     conn.close(VarInt::from_u32(ERR_NORMAL_CLOSE), b"bye");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::CompleteGroup;
+    use close_protocol::{FLAG_KEYFRAME, GroupHeader, GroupTrailer, MediaObject, TrackKind};
+
+    fn make_group(kind: TrackKind, seq: u64, keyframe: bool) -> Arc<CompleteGroup> {
+        Arc::new(CompleteGroup {
+            header: GroupHeader {
+                channel_id: ChannelId([1u8; 32]),
+                track_id: 1,
+                kind,
+                group_seq: seq,
+                config_version: 1,
+                created_at_us: seq * 1000,
+            },
+            objects: vec![MediaObject {
+                object_seq: 0,
+                pts_us: (seq as i64) * 33_333,
+                dts_us: (seq as i64) * 33_333,
+                flags: if keyframe { FLAG_KEYFRAME } else { 0 },
+                payload: vec![0xAA; 16],
+            }],
+            trailer: GroupTrailer {
+                object_count: 1,
+                digest: [0u8; 32],
+                signature: [0u8; 64],
+            },
+        })
+    }
+
+    fn seqs(groups: &[Arc<CompleteGroup>]) -> Vec<u64> {
+        groups.iter().map(|g| g.header.group_seq).collect()
+    }
+
+    #[test]
+    fn track_reorder_video_out_of_order_delivers_contiguous() {
+        let base = Instant::now();
+        let mut ro = TrackReorder::new(TrackKind::Video);
+
+        // 先頭キーフレームとの順序逆転（#2 が先、#1(KF) が後）
+        assert!(seqs(&ro.push_at(make_group(TrackKind::Video, 2, false), base)).is_empty());
+        assert_eq!(
+            seqs(&ro.push_at(make_group(TrackKind::Video, 1, true), base)),
+            vec![1, 2]
+        );
+
+        // 同一 GOP 内の順序逆転（#4 -> #3、#6 -> #5）
+        assert!(seqs(&ro.push_at(make_group(TrackKind::Video, 4, false), base)).is_empty());
+        assert_eq!(
+            seqs(&ro.push_at(make_group(TrackKind::Video, 3, false), base)),
+            vec![3, 4]
+        );
+        assert!(seqs(&ro.push_at(make_group(TrackKind::Video, 6, false), base)).is_empty());
+        assert_eq!(
+            seqs(&ro.push_at(make_group(TrackKind::Video, 5, false), base)),
+            vec![5, 6]
+        );
+    }
+
+    #[test]
+    fn track_reorder_video_delayed_arrival_and_timer_reset_on_progress() {
+        let base = Instant::now();
+        let video_wait = Duration::from_millis(1000);
+        let mut ro = TrackReorder::new(TrackKind::Video);
+
+        assert_eq!(
+            seqs(&ro.push_at(make_group(TrackKind::Video, 1, true), base)),
+            vec![1]
+        );
+
+        // #2 未着のまま #3 と #5 を先行投入
+        assert!(seqs(&ro.push_at(make_group(TrackKind::Video, 3, false), base)).is_empty());
+        assert!(seqs(&ro.push_at(make_group(TrackKind::Video, 5, false), base)).is_empty());
+
+        // 800ms 経過時点ではまだ破棄されない
+        assert!(ro.flush_stale_at(video_wait, base + Duration::from_millis(800)).is_empty());
+
+        // 900ms 時点で #2 が遅着 → [2, 3] が送出され、残る #5 の待ち時刻が 900ms へリセットされる
+        assert_eq!(
+            seqs(&ro.push_at(make_group(TrackKind::Video, 2, false), base + Duration::from_millis(900))),
+            vec![2, 3]
+        );
+
+        // 元の基準点からは 1500ms だが、前進時刻 (900ms) からは 600ms のため誤破棄されない
+        assert!(ro.flush_stale_at(video_wait, base + Duration::from_millis(1500)).is_empty());
+
+        // 前進時刻 (900ms) から 1050ms 経過（1950ms）で欠番確定し GOP を破棄
+        assert!(ro.flush_stale_at(video_wait, base + Duration::from_millis(1950)).is_empty());
+
+        // 破棄後の遅着 #4 や同一 GOP 差分 #6 は一切送出されない
+        assert!(
+            seqs(&ro.push_at(make_group(TrackKind::Video, 4, false), base + Duration::from_millis(2000)))
+                .is_empty()
+        );
+        assert!(
+            seqs(&ro.push_at(make_group(TrackKind::Video, 6, false), base + Duration::from_millis(2000)))
+                .is_empty()
+        );
+
+        // 次のキーフレーム #7 で復帰
+        assert_eq!(
+            seqs(&ro.push_at(make_group(TrackKind::Video, 7, true), base + Duration::from_millis(2000))),
+            vec![7]
+        );
+    }
+
+    #[test]
+    fn track_reorder_video_more_than_16_ahead_recovers_and_over_max_buffered_drops_without_timeout() {
+        assert_eq!(TrackReorder::MAX_BUFFERED, 64);
+
+        let base = Instant::now();
+        let mut ro = TrackReorder::new(TrackKind::Video);
+
+        assert_eq!(
+            seqs(&ro.push_at(make_group(TrackKind::Video, 1, true), base)),
+            vec![1]
+        );
+
+        // 前半：#2 未着のまま 16 個超（20 個: #3..=#22）を先行投入しても破棄されず復帰する
+        for seq in 3..=22u64 {
+            assert!(seqs(&ro.push_at(make_group(TrackKind::Video, seq, false), base)).is_empty());
+        }
+        let recovered = ro.push_at(
+            make_group(TrackKind::Video, 2, false),
+            base + Duration::from_millis(500),
+        );
+        assert_eq!(seqs(&recovered), (2..=22u64).collect::<Vec<_>>());
+
+        // 後半：#23 未着のまま 64 個（#24..=#87）までは保持される
+        let t = base + Duration::from_millis(500);
+        for seq in 24..=87u64 {
+            assert!(seqs(&ro.push_at(make_group(TrackKind::Video, seq, false), t)).is_empty());
+        }
+        assert_eq!(ro.buffered.len(), TrackReorder::MAX_BUFFERED);
+        assert!(!ro.awaiting_keyframe);
+
+        // 65 個目（#88）を同一時刻 t（経過 0ms・1000ms を待たず）に投入した瞬間に GOP が即破棄される
+        assert!(seqs(&ro.push_at(make_group(TrackKind::Video, 88, false), t)).is_empty());
+        assert!(ro.awaiting_keyframe);
+        assert!(ro.buffered.is_empty());
+
+        // 破棄後の遅着 #23 と同一 GOP 差分 #89 は送出されず、次キーフレーム #90 で復帰
+        assert!(seqs(&ro.push_at(make_group(TrackKind::Video, 23, false), t)).is_empty());
+        assert!(seqs(&ro.push_at(make_group(TrackKind::Video, 89, false), t)).is_empty());
+        assert_eq!(
+            seqs(&ro.push_at(make_group(TrackKind::Video, 90, true), t)),
+            vec![90]
+        );
+    }
+
+    #[test]
+    fn track_reorder_audio_stale_advances_after_200ms() {
+        let base = Instant::now();
+        let audio_wait = Duration::from_millis(200);
+        let mut ro = TrackReorder::new(TrackKind::Audio);
+
+        assert_eq!(
+            seqs(&ro.push_at(make_group(TrackKind::Audio, 1, false), base)),
+            vec![1]
+        );
+        assert!(seqs(&ro.push_at(make_group(TrackKind::Audio, 3, false), base)).is_empty());
+
+        assert!(ro.flush_stale_at(audio_wait, base + Duration::from_millis(150)).is_empty());
+        assert_eq!(
+            seqs(&ro.flush_stale_at(audio_wait, base + Duration::from_millis(200))),
+            vec![3]
+        );
+    }
 }

@@ -25,6 +25,7 @@ fn wan_config(privacy: PrivacyMode, max_children: usize) -> NodeConfig {
         handshake_timeout: Duration::from_secs(20),
         hint_interval: Duration::from_secs(5),
         test_object_pacing: None,
+        ..NodeConfig::default()
     }
 }
 

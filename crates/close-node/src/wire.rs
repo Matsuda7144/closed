@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
@@ -252,14 +252,19 @@ pub async fn recv_and_verify_group(
     }
 }
 
+/// `CompleteGroup` 内の全 `MediaObject` ペイロード合計バイト数を返す。
+pub(crate) fn group_payload_bytes(group: &CompleteGroup) -> usize {
+    group.objects.iter().fold(0usize, |acc, obj| acc.saturating_add(obj.payload.len()))
+}
+
 /// 単方向ストリームから 1 つの `CompleteGroup` を受信・署名検証する。
 ///
-/// 既に新しい Video Group を受信済みの場合は `STOP_SENDING(ERR_GROUP_EXPIRED)` で即時スキップし、
-/// セキュリティ違反とは明確に区別して `RecvGroupOutcome::SkippedExpired` を返す。
+/// 既に新しいキーフレーム先頭の Video Group を受信済みの場合は `STOP_SENDING(ERR_GROUP_EXPIRED)` で
+/// 旧 GOP チャンクを即時スキップし、セキュリティ違反とは明確に区別して `RecvGroupOutcome::SkippedExpired` を返す。
 pub async fn recv_and_verify_group_with_latest(
     recv: &mut RecvStream,
     expected_channel: ChannelId,
-    latest_video_seq: &Arc<RwLock<HashMap<u16, u64>>>,
+    latest_keyframe_seq: &Arc<RwLock<HashMap<u16, u64>>>,
 ) -> Result<RecvGroupOutcome> {
     let header: GroupHeader = read_frame(recv, FrameKind::GroupHeader, MAX_CONTROL_FRAME_BYTES).await?;
     if header.channel_id != expected_channel {
@@ -268,11 +273,11 @@ pub async fn recv_and_verify_group_with_latest(
     }
 
     if header.kind == TrackKind::Video {
-        let map = latest_video_seq.read().await;
-        if let Some(&latest) = map.get(&header.track_id) {
-            // 同一 GOP 内のミニチャンク並列受信を誤破棄しないよう、
-            // 明らかに古い seq のみを早期スキップ対象とする（厳密整列は TrackReorder が担当）。
-            if header.group_seq + 8 < latest {
+        let map = latest_keyframe_seq.read().await;
+        if let Some(&latest_kf) = map.get(&header.track_id) {
+            // 現行 GOP の全チャンクは group_seq >= latest_kf であるため、
+            // strictly より小さい（旧 GOP に属する）チャンクのみを安全に早期スキップする。
+            if header.group_seq < latest_kf {
                 let _ = recv.stop(VarInt::from_u32(ERR_GROUP_EXPIRED));
                 return Ok(RecvGroupOutcome::SkippedExpired);
             }
@@ -343,10 +348,11 @@ pub async fn recv_and_verify_group_with_latest(
                     let _ = recv.stop(VarInt::from_u32(ERR_INVALID_SIGNATURE));
                     return Err(e.into());
                 }
-                // 偽装親によるシーケンス汚染（DoS）を防ぐため、署名検証成功後にのみ最新 seq を記録する。
-                // またトラック数の上限を 16 に制限してメモリ膨張を防ぐ。
-                if header.kind == TrackKind::Video {
-                    let mut map = latest_video_seq.write().await;
+                // 偽装親によるシーケンス汚染（DoS）を防ぐため、署名検証成功後かつ
+                // キーフレーム先頭 Group のみで最新キーフレーム seq を更新する。
+                if header.kind == TrackKind::Video && objects.first().is_some_and(|o| o.is_keyframe())
+                {
+                    let mut map = latest_keyframe_seq.write().await;
                     if let Some(entry) = map.get_mut(&header.track_id) {
                         if header.group_seq > *entry {
                             *entry = header.group_seq;
@@ -405,8 +411,18 @@ struct ChildEntry {
     tx: mpsc::Sender<OutboundItem>,
     /// 映像専用の有界送信チャネル（直列送出＋新キーフレーム到達時の旧 GOP リセット）。
     video_tx: mpsc::Sender<Arc<CompleteGroup>>,
+    /// 同一 GOP 内で 1 チャンクでも破棄された際、次キーフレームまで残りの差分を捨てるフラグ。
+    video_gop_broken: Arc<AtomicBool>,
     /// 音声・メタデータ専用の有界送信チャネル（映像から独立して直列送出）。
     audio_tx: mpsc::Sender<Arc<CompleteGroup>>,
+}
+
+/// 映像トラック 1 GOP 分のバイト上限付き途中参加キャッシュ。
+#[derive(Default)]
+struct VideoGopCache {
+    groups: VecDeque<Arc<CompleteGroup>>,
+    total_bytes: usize,
+    overflowed: bool,
 }
 
 /// 配信ノード・中継ノードで共有する下流子ピア管理とファンアウト機構。
@@ -417,7 +433,10 @@ pub struct ChildRegistry {
     child_queue_capacity: usize,
     dropped_groups: Arc<AtomicU64>,
     reset_expired_groups: Arc<AtomicU64>,
-    /// 途中参加用に保持するトラックごとの最新 Group キャッシュ。
+    /// 途中参加用に保持する映像トラックごとの最新完全 GOP キャッシュ（バイト上限付き）。
+    video_caches: Arc<RwLock<HashMap<u16, VideoGopCache>>>,
+    video_cache_max_bytes: usize,
+    /// 途中参加用に保持する非映像トラックごとの最新 Group キャッシュ。
     latest_groups: Arc<RwLock<HashMap<u16, VecDeque<Arc<CompleteGroup>>>>>,
     group_cache_capacity: usize,
     /// 途中参加用に保持する最新チャット履歴。
@@ -433,12 +452,31 @@ impl ChildRegistry {
         group_cache_capacity: usize,
         chat_history_capacity: usize,
     ) -> Self {
+        Self::with_video_cache_bytes(
+            max_children,
+            child_queue_capacity,
+            group_cache_capacity,
+            chat_history_capacity,
+            crate::config::DEFAULT_VIDEO_CACHE_MAX_BYTES,
+        )
+    }
+
+    /// 映像 GOP キャッシュ最大バイト数を指定して `ChildRegistry` を作成する。
+    pub fn with_video_cache_bytes(
+        max_children: usize,
+        child_queue_capacity: usize,
+        group_cache_capacity: usize,
+        chat_history_capacity: usize,
+        video_cache_max_bytes: usize,
+    ) -> Self {
         Self {
             inner: Arc::new(RwLock::new(HashMap::new())),
             max_children,
             child_queue_capacity: child_queue_capacity.max(1),
             dropped_groups: Arc::new(AtomicU64::new(0)),
             reset_expired_groups: Arc::new(AtomicU64::new(0)),
+            video_caches: Arc::new(RwLock::new(HashMap::new())),
+            video_cache_max_bytes: video_cache_max_bytes.max(1),
             latest_groups: Arc::new(RwLock::new(HashMap::new())),
             group_cache_capacity,
             chat_history: Arc::new(RwLock::new(VecDeque::new())),
@@ -466,6 +504,11 @@ impl ChildRegistry {
         self.reset_expired_groups.clone()
     }
 
+    /// 破棄カウンタへの共有ハンドルを返す。
+    pub fn dropped_counter(&self) -> Arc<AtomicU64> {
+        self.dropped_groups.clone()
+    }
+
     /// 接続中の各子ピアのプライバシー安全な経路サマリを返す（生 IP 非含有）。
     pub async fn child_paths(&self) -> Vec<(PeerId, ConnectionPathSummary)> {
         self.inner
@@ -491,7 +534,8 @@ impl ChildRegistry {
             return None;
         }
         let (tx, rx) = mpsc::channel(self.child_queue_capacity.max(16));
-        let (video_tx, video_rx) = mpsc::channel(self.child_queue_capacity.max(64));
+        // 8 秒 GOP のミニチャンク（約 60〜134 件）や途中参加直後のバーストに耐えるよう最低 256 件を確保する。
+        let (video_tx, video_rx) = mpsc::channel(self.child_queue_capacity.max(256));
         let (audio_tx, audio_rx) = mpsc::channel(self.child_queue_capacity.max(32));
         map.insert(
             hint.peer_id,
@@ -500,6 +544,7 @@ impl ChildRegistry {
                 conn,
                 tx,
                 video_tx,
+                video_gop_broken: Arc::new(AtomicBool::new(false)),
                 audio_tx,
             },
         );
@@ -549,31 +594,50 @@ impl ChildRegistry {
 
     /// 途中参加用に保持しているメディア Group キャッシュを全消去する（コーデック変更時）。
     pub async fn clear_media_cache(&self) {
+        self.video_caches.write().await.clear();
         self.latest_groups.write().await.clear();
     }
 
     /// Group をキャッシュへ保存し、すべての子ピアへ非ブロッキングに配布する。
     ///
-    /// Video トラックは GOP 認識型でキャッシュする：キーフレーム先頭の Group が到着したら
-    /// 同一トラックの旧 GOP を置き換え、非キーフレーム先頭（同一 GOP 内の低遅延ミニチャンク）
-    /// は上限 32 チャンクまで追記する。
-    /// キュー満杯の子ピアに対しては遅延蓄積を防ぐためドロップしてカウンタを増やす。
+    /// Video トラックはバイト上限付きで GOP 全体をキャッシュする。1 GOP が上限を超過した場合は
+    /// 途中欠けキャッシュを作らずその GOP のキャッシュを全破棄する。
+    /// また、いずれかの子ピアへの `try_send` が失敗した場合は、同一 GOP の後続差分チャンクも
+    /// すべて破棄して `dropped_groups` に計上し、次のキーフレームから復帰させる。
     pub async fn broadcast_group(&self, group: Arc<CompleteGroup>) {
+        let is_video = group.header.kind == TrackKind::Video;
+        let starts_keyframe = is_video && group.objects.first().is_some_and(|o| o.is_keyframe());
+
         if self.group_cache_capacity > 0 {
-            let mut cache = self.latest_groups.write().await;
-            let deque = cache.entry(group.header.track_id).or_default();
-            if group.header.kind == TrackKind::Video {
-                let starts_keyframe = group.objects.first().is_some_and(|o| o.is_keyframe());
+            if is_video {
+                let bytes = group_payload_bytes(&group);
+                let mut caches = self.video_caches.write().await;
+                let entry = caches.entry(group.header.track_id).or_default();
                 if starts_keyframe {
-                    deque.clear();
-                    deque.push_back(group.clone());
-                } else if !deque.is_empty() {
-                    const MAX_GOP_MINI_CHUNKS: usize = 32;
-                    if deque.len() < MAX_GOP_MINI_CHUNKS {
-                        deque.push_back(group.clone());
+                    entry.groups.clear();
+                    entry.total_bytes = 0;
+                    if bytes <= self.video_cache_max_bytes {
+                        entry.overflowed = false;
+                        entry.groups.push_back(group.clone());
+                        entry.total_bytes = bytes;
+                    } else {
+                        entry.overflowed = true;
+                    }
+                } else if !entry.overflowed && !entry.groups.is_empty() {
+                    let next_total = entry.total_bytes.saturating_add(bytes);
+                    if next_total <= self.video_cache_max_bytes {
+                        entry.groups.push_back(group.clone());
+                        entry.total_bytes = next_total;
+                    } else {
+                        // 途中欠け GOP をキャッシュしないよう、上限超過時点で当該 GOP 全体を破棄する。
+                        entry.groups.clear();
+                        entry.total_bytes = 0;
+                        entry.overflowed = true;
                     }
                 }
             } else {
+                let mut cache = self.latest_groups.write().await;
+                let deque = cache.entry(group.header.track_id).or_default();
                 deque.push_back(group.clone());
                 while deque.len() > self.group_cache_capacity {
                     deque.pop_front();
@@ -581,24 +645,42 @@ impl ChildRegistry {
             }
         }
 
-        let is_video = group.header.kind == TrackKind::Video;
-        let senders: Vec<mpsc::Sender<Arc<CompleteGroup>>> = self
-            .inner
-            .read()
-            .await
-            .values()
-            .map(|entry| {
-                if is_video {
-                    entry.video_tx.clone()
-                } else {
-                    entry.audio_tx.clone()
-                }
-            })
-            .collect();
+        if is_video {
+            let targets: Vec<(mpsc::Sender<Arc<CompleteGroup>>, Arc<AtomicBool>)> = self
+                .inner
+                .read()
+                .await
+                .values()
+                .map(|entry| (entry.video_tx.clone(), entry.video_gop_broken.clone()))
+                .collect();
 
-        for tx in senders {
-            if tx.try_send(group.clone()).is_err() {
-                self.dropped_groups.fetch_add(1, Ordering::Relaxed);
+            for (tx, broken_flag) in targets {
+                if starts_keyframe {
+                    broken_flag.store(false, Ordering::Relaxed);
+                    if tx.try_send(group.clone()).is_err() {
+                        broken_flag.store(true, Ordering::Relaxed);
+                        self.dropped_groups.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else if broken_flag.load(Ordering::Relaxed) {
+                    self.dropped_groups.fetch_add(1, Ordering::Relaxed);
+                } else if tx.try_send(group.clone()).is_err() {
+                    broken_flag.store(true, Ordering::Relaxed);
+                    self.dropped_groups.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        } else {
+            let senders: Vec<mpsc::Sender<Arc<CompleteGroup>>> = self
+                .inner
+                .read()
+                .await
+                .values()
+                .map(|entry| entry.audio_tx.clone())
+                .collect();
+
+            for tx in senders {
+                if tx.try_send(group.clone()).is_err() {
+                    self.dropped_groups.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -643,11 +725,23 @@ impl ChildRegistry {
 
     /// 途中参加ノード向けに保持中の Group スナップショットを返す。
     pub async fn cached_groups(&self) -> Vec<Arc<CompleteGroup>> {
-        let cache = self.latest_groups.read().await;
         let mut out = Vec::new();
-        for deque in cache.values() {
-            for g in deque {
-                out.push(g.clone());
+        {
+            let caches = self.video_caches.read().await;
+            for entry in caches.values() {
+                if !entry.overflowed {
+                    for g in &entry.groups {
+                        out.push(g.clone());
+                    }
+                }
+            }
+        }
+        {
+            let cache = self.latest_groups.read().await;
+            for deque in cache.values() {
+                for g in deque {
+                    out.push(g.clone());
+                }
             }
         }
         // 古い順（Audio/Video 含め seq 順）に並べる
@@ -675,6 +769,8 @@ pub fn spawn_child_writer(
     initial_groups: Vec<Arc<CompleteGroup>>,
     initial_chats: Vec<ChatMessage>,
     reset_counter: Arc<AtomicU64>,
+    dropped_counter: Arc<AtomicU64>,
+    video_pending_max_bytes: usize,
     object_pacing: Option<Duration>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -688,19 +784,60 @@ pub fn spawn_child_writer(
             }
         }
 
-        // 1. 映像直列送出タスク（同時オープン UniStream は最大 1 本・新キーフレーム時のみ RESET）
+        // 1. 映像直列送出タスク（同時オープン UniStream は最大 1 本・バイト上限超過時は GOP 単位で破棄）
         let v_conn = conn.clone();
         let v_counter = reset_counter.clone();
+        let v_dropped = dropped_counter.clone();
+        let pending_limit = video_pending_max_bytes.max(1);
         let video_task = AbortOnDrop(tokio::spawn(async move {
-            let mut pending: VecDeque<Arc<CompleteGroup>> = initial_video.into();
+            let mut pending: VecDeque<(Arc<CompleteGroup>, usize)> = VecDeque::new();
+            let mut pending_bytes: usize = 0;
+            let mut broken_current_gop = false;
+            // 初期キャッシュと video_rx の境界で重複投入された Group（特にキーフレーム）をスキップするための最大 seq。
+            let mut initial_max_seq: HashMap<u16, u64> = HashMap::new();
+            for g in initial_video {
+                initial_max_seq
+                    .entry(g.header.track_id)
+                    .and_modify(|m| *m = (*m).max(g.header.group_seq))
+                    .or_insert(g.header.group_seq);
+                let sz = group_payload_bytes(&g);
+                pending_bytes = pending_bytes.saturating_add(sz);
+                pending.push_back((g, sz));
+            }
+
             loop {
-                let Some(group) = (if let Some(g) = pending.pop_front() {
-                    Some(g)
+                let Some((group, group_bytes)) = (if let Some(entry) = pending.pop_front() {
+                    pending_bytes = pending_bytes.saturating_sub(entry.1);
+                    Some(entry)
                 } else {
-                    video_rx.recv().await
+                    loop {
+                        match video_rx.recv().await {
+                            Some(g) => {
+                                if initial_max_seq
+                                    .get(&g.header.track_id)
+                                    .is_some_and(|&max_seq| g.header.group_seq <= max_seq)
+                                {
+                                    continue;
+                                }
+                                let sz = group_payload_bytes(&g);
+                                break Some((g, sz));
+                            }
+                            None => break None,
+                        }
+                    }
                 }) else {
                     break;
                 };
+
+                let _ = group_bytes;
+                let starts_kf = group.objects.first().is_some_and(|o| o.is_keyframe());
+                if broken_current_gop && !starts_kf {
+                    v_dropped.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                if starts_kf {
+                    broken_current_gop = false;
+                }
 
                 let (cancel_tx, cancel_rx) = oneshot::channel();
                 let mut send_fut = Box::pin(send_group_stream_cancellable(
@@ -730,19 +867,41 @@ pub fn spawn_child_writer(
                         maybe_next = video_rx.recv() => {
                             match maybe_next {
                                 Some(next_group) => {
+                                    if initial_max_seq
+                                        .get(&next_group.header.track_id)
+                                        .is_some_and(|&max_seq| next_group.header.group_seq <= max_seq)
+                                    {
+                                        continue;
+                                    }
                                     let is_kf_start = next_group
                                         .objects
                                         .first()
                                         .is_some_and(|o| o.is_keyframe());
+                                    let next_bytes = group_payload_bytes(&next_group);
                                     if is_kf_start {
                                         // 新しい GOP が来たため旧 GOP の未送出チャンクを破棄し、送信中も即 RESET。
+                                        broken_current_gop = false;
                                         pending.clear();
-                                        pending.push_back(next_group);
+                                        pending.push_back((next_group, next_bytes));
+                                        pending_bytes = next_bytes;
                                         if let Some(tx) = cancel_tx.take() {
                                             let _ = tx.send(());
                                         }
-                                    } else if pending.len() < 32 {
-                                        pending.push_back(next_group);
+                                    } else if broken_current_gop {
+                                        v_dropped.fetch_add(1, Ordering::Relaxed);
+                                    } else if pending_bytes.saturating_add(next_bytes) > pending_limit {
+                                        // バイト上限超過：破損 GOP の差分を送り続けないよう残りをすべて破棄し次 KF を待つ。
+                                        let cleared = pending.len() as u64;
+                                        pending.clear();
+                                        pending_bytes = 0;
+                                        broken_current_gop = true;
+                                        v_dropped.fetch_add(cleared + 1, Ordering::Relaxed);
+                                        if let Some(tx) = cancel_tx.take() {
+                                            let _ = tx.send(());
+                                        }
+                                    } else {
+                                        pending_bytes = pending_bytes.saturating_add(next_bytes);
+                                        pending.push_back((next_group, next_bytes));
                                     }
                                 }
                                 None => {

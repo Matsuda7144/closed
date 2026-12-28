@@ -195,11 +195,12 @@ impl PublisherNode {
         let channel_id = signer.channel_id();
         let title = title.into();
 
-        let children = ChildRegistry::new(
+        let children = ChildRegistry::with_video_cache_bytes(
             config.max_children,
             config.child_queue_capacity,
             config.group_cache_capacity,
             config.chat_history_capacity,
+            config.video_cache_max_bytes,
         );
 
         let (events_tx, _) = broadcast::channel(256);
@@ -802,6 +803,10 @@ async fn handle_publisher_downstream(
         return Ok(());
     };
 
+    // 登録直後にキャッシュを取得し、Welcome 送信中の割り込みによる境界重複ウィンドウを最小化する。
+    let initial_groups = state.children.cached_groups().await;
+    let initial_chats = state.children.cached_chats().await;
+
     let configs = state.configs.read().await.clone();
     let hints = state.children.peer_hints(Some(peer_id), MAX_PEER_HINTS).await;
     write_control(
@@ -828,8 +833,6 @@ async fn handle_publisher_downstream(
             .await;
     }
 
-    let initial_groups = state.children.cached_groups().await;
-    let initial_chats = state.children.cached_chats().await;
     let writer = AbortOnDrop(spawn_child_writer(
         conn.clone(),
         ctrl_send,
@@ -839,6 +842,8 @@ async fn handle_publisher_downstream(
         initial_groups,
         initial_chats,
         state.children.reset_counter(),
+        state.children.dropped_counter(),
+        state.config.child_video_pending_max_bytes,
         state.config.test_object_pacing,
     ));
 
