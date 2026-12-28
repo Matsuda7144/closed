@@ -45,7 +45,7 @@ OBS (RTMP) または合成映像 → Publisher → Relay A → Relay B → Viewe
   - [x] プライバシー安全な接続経路診断（`TransportKind`・`has_ip_path`・`has_relay_path`・`rtt_ms`、生 IP 非含有）
   - [x] オフライン E2E 統合テスト 6 件 PASS（多段リレー・途中参加・チャット・リダイレクト・フェイルオーバー・輻輳 `RESET_STREAM`・改ざん検知フェイルオーバー・Relay-Only 設定検証）
   - [x] 実 WAN（`presets::N0`）E2E テスト 2 件 PASS（招待チケットのみでの接続、および `RelayOnly` 時の `advertised_ip=false`・`has_ip_path=false` 実証）
-    - 実測メモ（2026-12-28）:
+    - 実測メモ（2026-12-28、※ `gop_latencies_ms` は `Group` 送出時刻→受信・検証完了のネットワーク伝送遅延であり、カメラ→画面のエンドツーエンド遅延ではない）:
       - `Standard`: `gop_latencies_ms=[119.7, 13.7, 13.9]`（`rtt_ms=220`、途中経過で `Direct` / 低遅延へ移行）
       - `RelayOnly`: `advertised_ip=false`, `selected=Relay`, `has_ip_path=false`, `has_relay_path=true`, `rtt_ms=372`, `gop_latencies_ms=[165.0, 193.4, 200.5]`（国内自前 `iroh-relay` で大幅短縮可能）
 - **`crates/close-cli`**
@@ -77,15 +77,31 @@ OBS (RTMP) または合成映像 → Publisher → Relay A → Relay B → Viewe
   - [x] `Ffi_Publish_Subscribe_Media_And_Chat_EndToEnd`
   - [x] `ObsRtmp_To_Close_To_LoopbackFlv_EndToEnd`
   - [x] `EnhancedRtmpV2_Av1_Opus_Parse_And_Forward`
+- **品質・セキュリティ・UI 整備（完了）**
+  - [x] ポップアウトプレイヤー（ショートカット・マウスジェスチャー・サイズ制御・公式 `libmpv` 自動導入）
+  - [x] 配信者モデレーション（NG ワード / タイムアウト / BAN・マルチホップ送信者 Ed25519 署名検証）
+  - [x] セキュリティ監査修正（サイズ上限・レート制限・DPAPI キー保護・展開安全性強化）
+  - [x] GOP 整合性修正（バイト上限キャッシュ・`pending` 上限整合・欠損 GOP 破棄・`TrackReorder` 単体＆再現テスト）
+  - [x] 標準モード IP 可視性の README / UI 明記と配信者既定 `Relay-Only` 化、CLI 遅延表記（`net_latency`）の明確化
 - **実機受け入れ確認（次ステップ）**
   - [ ] 実 OBS Studio から `Closed.Windows` へ配信し、別端末・`libmpv` で映像・音声・チャットを通す手動受け入れ確認
   - [ ] PeerCast Nova の録画・無劣化 MP4 リマックス基盤や追っかけ再生 UI の移植（必要に応じ拡張）
 
 ---
 
+## Phase 2.5：次期優先課題（Phase 3 から前倒し）
+
+- **プロトコル構造改善：「1 GOP = 1 QUIC ストリーム（ストリーム内チャンク署名）」への移行**
+  - 現行のミニチャンク単位ストリーム分割に伴うリオーダー上限・タイムアウト調整問題を構造的に解消
+  - 新キーフレーム到着時の `RESET_STREAM` 猶予設計（わずかな遅延子ピアの GOP 末尾欠落緩和）を含む
+- **自前 `iroh-relay`（配信者向け高帯域リレー）対応の前倒し**
+  - 公開リレー（`presets::N0`）は本番の高画質配信に不向きなため、自前リレーの構築・導入ガイドおよび設定 UI 支援を前倒しで整備
+
+---
+
 ## Phase 3：拡張・プロダクト化
 
-- 自前 `iroh-relay`（配信者専用エントリーリレー）の簡単セットアップ・設定 UI
+- 自前 `iroh-relay` の自動構成・ホスティング支援（基本対応・ガイドは Phase 2.5 へ前倒し）
 - プライベート／招待限定配信向けのエンドツーエンド暗号化（視聴鍵・招待トークン）
 - マルチトラック／ABR（高画質層＋低帯域層の同時配信・上り帯域に応じた自動切替）
 - 署名付き分散ディレクトリ（チャンネル一覧・検索・複数ディレクトリフェデレーション）

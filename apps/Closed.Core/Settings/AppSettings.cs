@@ -85,7 +85,8 @@ public sealed record AppSettings
 
     // 配信 (OBS)
     public string PublishTitle { get; init; } = "closed テスト配信";
-    public int PublishPrivacyIndex { get; init; }
+    /// <summary>配信者の初期プライバシー設定は安全側の IP 秘匿（Relay-Only = 1）。</summary>
+    public int PublishPrivacyIndex { get; init; } = 1;
     public int PublishMaxChildren { get; init; } = 4;
     public int RtmpPort { get; init; } = 1935;
     public string PublishRelayUrl { get; init; } = string.Empty;

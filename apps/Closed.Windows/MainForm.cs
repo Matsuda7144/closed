@@ -26,6 +26,12 @@ public sealed class MainForm : Form
     // 視聴 / リレー ランチャー
     private readonly TextBox _txtTicket = MakeTextBox();
     private readonly ComboBox _cmbViewPrivacy = MakePrivacyCombo();
+    private readonly Label _lblViewPrivacyNote = new()
+    {
+        AutoSize = true,
+        ForeColor = ClosedTheme.HeaderMeta,
+        Margin = new Padding(4, 0, 4, 4),
+    };
     private readonly NumericUpDown _numViewMaxChildren = MakeNumeric(0, 64, 4);
     private readonly TextBox _txtViewRelayUrl = MakeTextBox();
     private readonly TextBox _txtLibMpvPath = MakeTextBox();
@@ -46,6 +52,12 @@ public sealed class MainForm : Form
     // 配信 (OBS) 用
     private readonly TextBox _txtPubTitle = MakeTextBox("closed テスト配信");
     private readonly ComboBox _cmbPubPrivacy = MakePrivacyCombo();
+    private readonly Label _lblPubPrivacyNote = new()
+    {
+        AutoSize = true,
+        ForeColor = ClosedTheme.HeaderMeta,
+        Margin = new Padding(4, 0, 4, 4),
+    };
     private readonly NumericUpDown _numPubMaxChildren = MakeNumeric(1, 64, 4);
     private readonly TextBox _txtPubRelayUrl = MakeTextBox();
     private readonly NumericUpDown _numRtmpPort = MakeNumeric(1024, 65535, 1935);
@@ -174,6 +186,7 @@ public sealed class MainForm : Form
         Controls.Add(split);
 
         WireEvents();
+        UpdatePrivacyNotes();
         _saveTimer.Tick += (_, _) => SaveSettingsNow();
         _statsTimer.Tick += (_, _) => RefreshStats();
         _statsTimer.Start();
@@ -355,8 +368,12 @@ public sealed class MainForm : Form
         opts.Controls.Add(MakeOptionGroup(MakeGroupLabel("HWデコード:"), _cmbHwdec));
         AddRow(1, "接続・再生:", opts);
 
-        AddRow(2, "リレーURL(任意):", _txtViewRelayUrl);
-        AddRow(3, "チャット表示名:", _txtDefaultName);
+        form.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        form.Controls.Add(_lblViewPrivacyNote, 1, 2);
+        form.SetColumnSpan(_lblViewPrivacyNote, 2);
+
+        AddRow(3, "リレーURL(任意):", _txtViewRelayUrl);
+        AddRow(4, "チャット表示名:", _txtDefaultName);
 
         var btnBrowse = MakeInlineButton("参照...", 58);
         btnBrowse.Click += (_, _) => BrowseLibMpv();
@@ -371,10 +388,10 @@ public sealed class MainForm : Form
         };
         mpvActions.Controls.Add(btnBrowse);
         mpvActions.Controls.Add(_btnInstallMpv);
-        AddRow(4, "libmpv-2.dll:", _txtLibMpvPath, mpvActions);
+        AddRow(5, "libmpv-2.dll:", _txtLibMpvPath, mpvActions);
 
         form.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        form.Controls.Add(_lblMpvStatus, 1, 5);
+        form.Controls.Add(_lblMpvStatus, 1, 6);
         form.SetColumnSpan(_lblMpvStatus, 2);
 
         var actions = new FlowLayoutPanel
@@ -405,6 +422,7 @@ public sealed class MainForm : Form
         {
             var maxW = Math.Max(160, root.ClientSize.Width - 12);
             hint.MaximumSize = new Size(maxW, 0);
+            _lblViewPrivacyNote.MaximumSize = new Size(Math.Max(140, root.ClientSize.Width - 130), 0);
         }
         root.SizeChanged += (_, _) => UpdateHintWidth();
         page.SizeChanged += (_, _) => UpdateHintWidth();
@@ -465,11 +483,16 @@ public sealed class MainForm : Form
         pubOpts.Controls.Add(MakeOptionGroup(MakeGroupLabel("最大子数:"), _numPubMaxChildren));
         pubOpts.Controls.Add(MakeOptionGroup(MakeGroupLabel("RTMP ポート:"), _numRtmpPort));
         AddRow(1, "接続設定:", pubOpts);
-        AddRow(2, "リレーURL(任意):", _txtPubRelayUrl);
+
+        form.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        form.Controls.Add(_lblPubPrivacyNote, 1, 2);
+        form.SetColumnSpan(_lblPubPrivacyNote, 2);
+
+        AddRow(3, "リレーURL(任意):", _txtPubRelayUrl);
 
         var btnCopyObs = MakeInlineButton("コピー", 58);
         btnCopyObs.Click += (_, _) => CopyText(_txtObsUrl.Text);
-        AddRow(3, "OBS サーバー:", _txtObsUrl, btnCopyObs);
+        AddRow(4, "OBS サーバー:", _txtObsUrl, btnCopyObs);
 
         var btnToggleKey = MakeInlineButton("表示", 58);
         btnToggleKey.Click += (_, _) =>
@@ -489,11 +512,18 @@ public sealed class MainForm : Form
         };
         keyActions.Controls.Add(btnToggleKey);
         keyActions.Controls.Add(btnCopyKey);
-        AddRow(4, "ストリームキー:", _txtStreamKey, keyActions);
+        AddRow(5, "ストリームキー:", _txtStreamKey, keyActions);
 
         var btnCopyTicket = MakeInlineButton("コピー", 58);
         btnCopyTicket.Click += (_, _) => CopyText(_txtShareTicket.Text);
-        AddRow(5, "招待チケット:", _txtShareTicket, btnCopyTicket);
+        AddRow(6, "招待チケット:", _txtShareTicket, btnCopyTicket);
+
+        void UpdatePubNoteWidth()
+        {
+            _lblPubPrivacyNote.MaximumSize = new Size(Math.Max(140, root.ClientSize.Width - 130), 0);
+        }
+        root.SizeChanged += (_, _) => UpdatePubNoteWidth();
+        page.SizeChanged += (_, _) => UpdatePubNoteWidth();
 
         var actions = new FlowLayoutPanel
         {
@@ -645,7 +675,11 @@ public sealed class MainForm : Form
 
         // 設定自動保存（500ms デバウンス）
         _txtTicket.TextChanged += (_, _) => ScheduleSave();
-        _cmbViewPrivacy.SelectedIndexChanged += (_, _) => ScheduleSave();
+        _cmbViewPrivacy.SelectedIndexChanged += (_, _) =>
+        {
+            UpdatePrivacyNotes();
+            ScheduleSave();
+        };
         _numViewMaxChildren.ValueChanged += (_, _) => ScheduleSave();
         _txtViewRelayUrl.TextChanged += (_, _) => ScheduleSave();
         _cmbHwdec.SelectedIndexChanged += (_, _) => ScheduleSave();
@@ -653,7 +687,11 @@ public sealed class MainForm : Form
         _txtLibMpvPath.TextChanged += (_, _) => ScheduleSave();
 
         _txtPubTitle.TextChanged += (_, _) => ScheduleSave();
-        _cmbPubPrivacy.SelectedIndexChanged += (_, _) => ScheduleSave();
+        _cmbPubPrivacy.SelectedIndexChanged += (_, _) =>
+        {
+            UpdatePrivacyNotes();
+            ScheduleSave();
+        };
         _numPubMaxChildren.ValueChanged += (_, _) => ScheduleSave();
         _numRtmpPort.ValueChanged += (_, _) => ScheduleSave();
         _txtPubRelayUrl.TextChanged += (_, _) => ScheduleSave();
@@ -1503,6 +1541,26 @@ public sealed class MainForm : Form
         TextAlign = ContentAlignment.MiddleLeft,
         Padding = new Padding(2, 6, 4, 2),
     };
+
+    private void UpdatePrivacyNotes()
+    {
+        static void Apply(Label label, int privacyIndex)
+        {
+            if (privacyIndex == 1)
+            {
+                label.Text = "※ 隣接ピアから IP を隠蔽します（高画質配信では自前リレー URL の指定を推奨）。";
+                label.ForeColor = ClosedTheme.HeaderMeta;
+            }
+            else
+            {
+                label.Text = "※ 標準モードでは直接 P2P 接続した相手ピアに IP アドレスが見えます（秘匿する場合は IP 秘匿を選択）。";
+                label.ForeColor = ClosedTheme.Body;
+            }
+        }
+
+        Apply(_lblViewPrivacyNote, _cmbViewPrivacy.SelectedIndex);
+        Apply(_lblPubPrivacyNote, _cmbPubPrivacy.SelectedIndex);
+    }
 
     private static Label MakeStatusLabel(string text) => new()
     {

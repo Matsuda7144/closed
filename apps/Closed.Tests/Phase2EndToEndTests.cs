@@ -768,6 +768,14 @@ public sealed class Phase2EndToEndTests
             Task.FromResult(respond(request));
     }
 
+    [Fact]
+    public void AppSettings_Defaults_PublisherToRelayOnly_And_ViewerToStandard()
+    {
+        var defaults = new AppSettings();
+        Assert.Equal(1, defaults.PublishPrivacyIndex);
+        Assert.Equal(0, defaults.ViewPrivacyIndex);
+    }
+
     private sealed class SyncProgress(Action<LibMpvSetupProgress> onReport) : IProgress<LibMpvSetupProgress>
     {
         public void Report(LibMpvSetupProgress value) => onReport(value);

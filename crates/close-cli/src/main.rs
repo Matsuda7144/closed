@@ -289,7 +289,7 @@ async fn run_subscriber(role: &str, ticket_uri: &str, config: NodeConfig, name: 
                 NodeEvent::MediaGroup(group) => {
                     let latency_ms = (now_unix_us().saturating_sub(group.header.created_at_us)) as f64 / 1000.0;
                     println!(
-                        "[RX {:?} #{}] objects={} latency={latency_ms:.1}ms (署名検証OK)",
+                        "[RX {:?} #{}] objects={} net_latency={latency_ms:.1}ms (送出→受信, 署名検証OK)",
                         group.header.kind,
                         group.header.group_seq,
                         group.objects.len()
