@@ -13,10 +13,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use close_protocol::{
-    ChannelId, CodecConfig, ControlMessage, ERR_INVALID_SIGNATURE, ERR_NORMAL_CLOSE, InviteTicket,
-    MAX_ANCESTOR_HOPS, MAX_CHAT_TEXT_BYTES, MAX_CODEC_CONFIG_BYTES, MAX_PEER_HINTS,
-    MAX_SENDER_NAME_BYTES, MAX_TITLE_BYTES, PRIORITY_CONTROL, PROTOCOL_VERSION, PeerHint, PeerId,
-    PeerSigner, UNI_STREAM_CHAT_BROADCAST, UNI_STREAM_MEDIA_GROUP, verify_chat_post,
+    ChannelId, CodecConfig, ControlMessage, ERR_GROUP_EXPIRED, ERR_INVALID_SIGNATURE,
+    ERR_NORMAL_CLOSE, InviteTicket, MAX_ANCESTOR_HOPS, MAX_CHAT_TEXT_BYTES,
+    MAX_CODEC_CONFIG_BYTES, MAX_PEER_HINTS, MAX_SENDER_NAME_BYTES, MAX_TITLE_BYTES,
+    PRIORITY_CONTROL, PROTOCOL_VERSION, PeerHint, PeerId, PeerSigner, UNI_STREAM_CHAT_BROADCAST,
+    UNI_STREAM_MEDIA_GROUP, UNI_STREAM_VIDEO_GOP, verify_chat_post,
 };
 use iroh::endpoint::VarInt;
 use iroh::{Endpoint, EndpointAddr};
@@ -32,8 +33,9 @@ use crate::endpoint::{
 use crate::model::{AddressBook, ConnectionPathSummary, NodeEvent, NodeStats, now_unix_us};
 use crate::publisher::{ChatRateLimiter, is_chat_post_timestamp_valid};
 use crate::wire::{
-    AbortOnDrop, ChildRegistry, RecvGroupOutcome, read_control, recv_and_verify_chat,
-    recv_and_verify_group_with_latest, spawn_child_writer, write_control,
+    AbortOnDrop, ChildRegistry, RecvGopChunkOutcome, RecvGroupOutcome, read_control,
+    recv_and_verify_chat, recv_and_verify_group_with_latest, recv_video_gop_chunk,
+    spawn_child_writer, write_control,
 };
 
 /// `SubscriberNode` の構築用エントリポイント。
@@ -330,6 +332,7 @@ impl SubscriberHandle {
             groups_dropped_backpressure: self.state.children.dropped_groups(),
             groups_reset_expired: self.state.children.reset_expired_groups(),
             groups_skipped_expired: self.state.groups_skipped_expired.load(Ordering::Relaxed),
+            video_gop_streams_opened: self.state.children.video_gop_streams_opened(),
             chats_delivered: self.state.chats_delivered.load(Ordering::Relaxed),
             security_violations: self.state.security_violations.load(Ordering::Relaxed),
             upstream_path: self.state.upstream_path.read().await.clone(),
@@ -788,6 +791,9 @@ async fn run_connected_session(
     let uni_task = tokio::spawn(async move {
         const MAX_CONCURRENT_UNI_STREAMS: usize = 16;
         let uni_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_UNI_STREAMS));
+        let (gop_notify_tx, _) = tokio::sync::watch::channel(0u64);
+        let video_gate: Arc<tokio::sync::Mutex<HashMap<u16, u64>>> =
+            Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         loop {
             let mut recv = match uni_conn.accept_uni().await {
                 Ok(r) => r,
@@ -799,6 +805,8 @@ async fn run_connected_session(
             let st = uni_state.clone();
             let vtx = uni_violation_tx.clone();
             let ro = reorder.clone();
+            let notify_tx = gop_notify_tx.clone();
+            let gate = video_gate.clone();
             tokio::spawn(async move {
                 let _permit = permit;
                 let mut tag = [0u8; 1];
@@ -806,6 +814,131 @@ async fn run_connected_session(
                     return;
                 }
                 match tag[0] {
+                    UNI_STREAM_VIDEO_GOP => {
+                        let mut gop_total_bytes: usize = 0;
+                        let first = match recv_video_gop_chunk(
+                            &mut recv,
+                            st.channel_id,
+                            None,
+                            &st.latest_keyframe_seq,
+                            &mut gop_total_bytes,
+                        )
+                        .await
+                        {
+                            Ok(RecvGopChunkOutcome::Chunk(g)) => Arc::new(g),
+                            Ok(RecvGopChunkOutcome::EndOfGop)
+                            | Ok(RecvGopChunkOutcome::SkippedExpired) => {
+                                st.groups_skipped_expired.fetch_add(1, Ordering::Relaxed);
+                                return;
+                            }
+                            Err(e) => {
+                                if is_security_error(&e) {
+                                    let _ = vtx.try_send(e.to_string());
+                                } else {
+                                    debug!("Video GOP 先頭チャンク受信エラー: {e}");
+                                }
+                                return;
+                            }
+                        };
+
+                        let gop_track_id = first.header.track_id;
+                        let gop_start_seq = first.header.group_seq;
+                        {
+                            let mut gmap = gate.lock().await;
+                            if let Some(&last_seq) = gmap.get(&gop_track_id) {
+                                if gop_start_seq <= last_seq {
+                                    let _ = recv.stop(VarInt::from_u32(ERR_GROUP_EXPIRED));
+                                    st.groups_skipped_expired.fetch_add(1, Ordering::Relaxed);
+                                    return;
+                                }
+                            }
+                            gmap.insert(gop_track_id, gop_start_seq);
+                        }
+
+                        // 既存 GOP ストリームへ新キーフレーム確定を通知し、自身の購読は通知後に開始する。
+                        notify_tx.send_modify(|n| *n = n.saturating_add(1));
+                        let mut gop_notify_rx = notify_tx.subscribe();
+
+                        st.groups_received.fetch_add(1, Ordering::Relaxed);
+                        let _ = st.events_tx.send(NodeEvent::MediaGroup(first.clone()));
+                        if st.config.max_children > 0 {
+                            st.children.broadcast_group(first).await;
+                        }
+
+                        let mut expected_seq = gop_start_seq.saturating_add(1);
+                        loop {
+                            let maybe_chunk_res = {
+                                let mut read_fut = Box::pin(recv_video_gop_chunk(
+                                    &mut recv,
+                                    st.channel_id,
+                                    Some((gop_track_id, expected_seq)),
+                                    &st.latest_keyframe_seq,
+                                    &mut gop_total_bytes,
+                                ));
+                                loop {
+                                    tokio::select! {
+                                        biased;
+                                        res = &mut read_fut => break Some(res),
+                                        changed = gop_notify_rx.changed() => {
+                                            if changed.is_err() {
+                                                break None;
+                                            }
+                                            let superseded = st
+                                                .latest_keyframe_seq
+                                                .read()
+                                                .await
+                                                .get(&gop_track_id)
+                                                .is_some_and(|&kf| kf > gop_start_seq);
+                                            if superseded {
+                                                break None;
+                                            }
+                                        }
+                                    }
+                                }
+                            };
+                            let Some(chunk_res) = maybe_chunk_res else {
+                                let _ = recv.stop(VarInt::from_u32(ERR_GROUP_EXPIRED));
+                                st.groups_skipped_expired.fetch_add(1, Ordering::Relaxed);
+                                break;
+                            };
+
+                            match chunk_res {
+                                Ok(RecvGopChunkOutcome::EndOfGop) => break,
+                                Ok(RecvGopChunkOutcome::SkippedExpired) => {
+                                    st.groups_skipped_expired.fetch_add(1, Ordering::Relaxed);
+                                    break;
+                                }
+                                Ok(RecvGopChunkOutcome::Chunk(chunk)) => {
+                                    let chunk = Arc::new(chunk);
+                                    {
+                                        let mut gmap = gate.lock().await;
+                                        if gmap.get(&gop_track_id).copied()
+                                            != Some(expected_seq.saturating_sub(1))
+                                        {
+                                            let _ = recv.stop(VarInt::from_u32(ERR_GROUP_EXPIRED));
+                                            st.groups_skipped_expired.fetch_add(1, Ordering::Relaxed);
+                                            break;
+                                        }
+                                        gmap.insert(gop_track_id, expected_seq);
+                                    }
+                                    expected_seq = expected_seq.saturating_add(1);
+                                    st.groups_received.fetch_add(1, Ordering::Relaxed);
+                                    let _ = st.events_tx.send(NodeEvent::MediaGroup(chunk.clone()));
+                                    if st.config.max_children > 0 {
+                                        st.children.broadcast_group(chunk).await;
+                                    }
+                                }
+                                Err(e) => {
+                                    if is_security_error(&e) {
+                                        let _ = vtx.try_send(e.to_string());
+                                    } else {
+                                        debug!("Video GOP チャンク受信エラー: {e}");
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     UNI_STREAM_MEDIA_GROUP => {
                         match recv_and_verify_group_with_latest(
                             &mut recv,
@@ -921,12 +1054,18 @@ async fn run_connected_session(
 fn is_security_error(err: &anyhow::Error) -> bool {
     if matches!(
         err.downcast_ref::<close_protocol::ProtocolError>(),
-        Some(close_protocol::ProtocolError::InvalidSignature(_))
+        Some(
+            close_protocol::ProtocolError::InvalidSignature(_)
+                | close_protocol::ProtocolError::UnexpectedFrameKind { .. }
+        )
     ) {
         return true;
     }
     let msg = err.to_string();
-    msg.contains("署名") || msg.contains("ダイジェスト") || msg.contains("ChannelId")
+    msg.contains("署名")
+        || msg.contains("ダイジェスト")
+        || msg.contains("ChannelId")
+        || msg.contains("プロトコル違反")
 }
 
 /// 並列受信された同一トラックの `Group` を厳密な `group_seq` 昇順へ整列する有界バッファ。
@@ -1326,6 +1465,7 @@ async fn handle_relay_downstream(
         initial_chats,
         state.children.reset_counter(),
         state.children.dropped_counter(),
+        state.children.gop_streams_counter(),
         state.config.child_video_pending_max_bytes,
         state.config.test_object_pacing,
     ));

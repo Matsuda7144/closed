@@ -391,3 +391,325 @@ async fn repro_late_join_gop_exceeding_16mib_cache_limit() {
         "同一 GOP 内でチャンク欠損のまま後続差分フレームが受信されました: {gap:?}"
     );
 }
+
+#[tokio::test]
+async fn late_join_8s_134_chunks_uses_single_stream_per_gop_and_delivers_all() {
+    let book = AddressBook::new();
+    let signer = ChannelSigner::generate();
+    let pub_node = PublisherNode::start(
+        local_config(4, None),
+        signer,
+        "134チャンク単一ストリーム検証",
+        sample_configs(),
+    )
+    .await
+    .unwrap();
+    book.insert(pub_node.peer_id(), pub_node.endpoint_addr())
+        .await;
+    let ticket = pub_node.invite_ticket();
+
+    // 8 秒 GOP を 60ms 分割した 134 チャンク（#1 = KF、#2..#100 途中参加前に投入）
+    pub_node
+        .publish_group(1, TrackKind::Video, 1, make_keyframe_group(0, 1024))
+        .await
+        .unwrap();
+    for seq in 2..=100u64 {
+        let base_pts = ((seq - 1) as i64) * 2 * 33_333;
+        pub_node
+            .publish_group(1, TrackKind::Video, 1, make_delta_group(2, base_pts, 256))
+            .await
+            .unwrap();
+    }
+
+    let (viewer, mut v_ev) =
+        SubscriberNode::connect_with_events(local_config(0, None), ticket, Some(book))
+            .await
+            .unwrap();
+    assert!(wait_connected(&mut v_ev, Duration::from_secs(5)).await);
+
+    // 同一 GOP のライブ分 #101..#134 を送出
+    for seq in 101..=134u64 {
+        let base_pts = ((seq - 1) as i64) * 2 * 33_333;
+        pub_node
+            .publish_group(1, TrackKind::Video, 1, make_delta_group(2, base_pts, 256))
+            .await
+            .unwrap();
+    }
+    // GOP 1 の全 134 チャンクが受信側へ届いたことを確認してから次 GOP のキーフレーム #135 を送る
+    // （未送出中に #135 を送ると最新 GOP 優先で GOP 1 が意図通り即 RESET されるため）。
+    let mut received = collect_video_until(&mut v_ev, 134, Duration::from_secs(10)).await;
+    // 次 GOP の先頭キーフレーム #135 を送出
+    pub_node
+        .publish_group(1, TrackKind::Video, 1, make_keyframe_group(8_000_000, 1024))
+        .await
+        .unwrap();
+
+    received.extend(collect_video_until(&mut v_ev, 135, Duration::from_secs(5)).await);
+    let stats = pub_node.stats().await;
+    let seqs: Vec<u64> = received.iter().map(|g| g.header.group_seq).collect();
+    let gap = find_broken_gop_gap(&received);
+    eprintln!(
+        "[single_stream_134] gop_streams={}, pub_dropped={}, pub_reset={}, received_count={}, first={:?}, last={:?}, gap={:?}",
+        stats.video_gop_streams_opened,
+        stats.groups_dropped_backpressure,
+        stats.groups_reset_expired,
+        seqs.len(),
+        seqs.first(),
+        seqs.last(),
+        gap
+    );
+
+    viewer.shutdown().await;
+    pub_node.shutdown().await;
+
+    assert_eq!(
+        seqs,
+        (1..=135u64).collect::<Vec<_>>(),
+        "134 チャンク GOP の途中参加でも全チャンク #1..#135 が欠落・誤破棄なく連続到達すること"
+    );
+    assert!(
+        gap.is_none(),
+        "同一 GOP 内でチャンク欠損のまま後続差分が渡されています: {gap:?}"
+    );
+    assert_eq!(
+        stats.video_gop_streams_opened, 2,
+        "135 チャンク送出でもオープンされた Video GOP ストリームは GOP 2 本分のみであること"
+    );
+}
+
+#[tokio::test]
+async fn three_hop_relay_streams_single_gop_per_quic_stream() {
+    let book = AddressBook::new();
+    let signer = ChannelSigner::generate();
+    let pub_node = PublisherNode::start(
+        local_config(4, None),
+        signer,
+        "3ホップ単一GOPストリーム検証",
+        sample_configs(),
+    )
+    .await
+    .unwrap();
+    book.insert(pub_node.peer_id(), pub_node.endpoint_addr())
+        .await;
+    let pub_ticket = pub_node.invite_ticket();
+
+    let (relay, mut r_ev) =
+        SubscriberNode::connect_with_events(local_config(4, None), pub_ticket.clone(), Some(book.clone()))
+            .await
+            .unwrap();
+    assert!(wait_connected(&mut r_ev, Duration::from_secs(5)).await);
+    book.insert(relay.peer_id(), relay.endpoint_addr()).await;
+
+    // GOP 1 の途中（#1..#45）までを先に配信（Relay がキャッシュ）
+    pub_node
+        .publish_group(1, TrackKind::Video, 1, make_keyframe_group(0, 1024))
+        .await
+        .unwrap();
+    for seq in 2..=45u64 {
+        let base_pts = ((seq - 1) as i64) * 2 * 33_333;
+        pub_node
+            .publish_group(1, TrackKind::Video, 1, make_delta_group(2, base_pts, 256))
+            .await
+            .unwrap();
+    }
+    // Relay が #45 まで受信し終えるのを少し待つ
+    let _ = collect_video_until(&mut r_ev, 45, Duration::from_secs(5)).await;
+
+    let mut relay_ticket = pub_ticket;
+    relay_ticket.entry = Some(relay.peer_id());
+    let (viewer, mut v_ev) =
+        SubscriberNode::connect_with_events(local_config(0, None), relay_ticket, Some(book))
+            .await
+            .unwrap();
+    assert!(wait_connected(&mut v_ev, Duration::from_secs(5)).await);
+
+    // 同一 GOP の残り #46..#70 を配信し、Viewer 到達後に次 GOP #71(KF) を送出
+    for seq in 46..=70u64 {
+        let base_pts = ((seq - 1) as i64) * 2 * 33_333;
+        pub_node
+            .publish_group(1, TrackKind::Video, 1, make_delta_group(2, base_pts, 256))
+            .await
+            .unwrap();
+    }
+    let mut received = collect_video_until(&mut v_ev, 70, Duration::from_secs(10)).await;
+    pub_node
+        .publish_group(1, TrackKind::Video, 1, make_keyframe_group(8_000_000, 1024))
+        .await
+        .unwrap();
+
+    received.extend(collect_video_until(&mut v_ev, 71, Duration::from_secs(5)).await);
+    let pub_stats = pub_node.stats().await;
+    let relay_stats = relay.stats().await;
+    let seqs: Vec<u64> = received.iter().map(|g| g.header.group_seq).collect();
+    eprintln!(
+        "[three_hop_single_gop] pub_streams={}, relay_streams={}, received_count={}, first={:?}, last={:?}",
+        pub_stats.video_gop_streams_opened,
+        relay_stats.video_gop_streams_opened,
+        seqs.len(),
+        seqs.first(),
+        seqs.last()
+    );
+
+    viewer.shutdown().await;
+    relay.shutdown().await;
+    pub_node.shutdown().await;
+
+    assert_eq!(seqs, (1..=71u64).collect::<Vec<_>>());
+    assert_eq!(pub_stats.video_gop_streams_opened, 2);
+    assert_eq!(relay_stats.video_gop_streams_opened, 2);
+}
+
+#[tokio::test]
+async fn tampered_gop_stream_gap_triggers_security_violation_and_failover() {
+    use close_node::{bind_endpoint, endpoint_id_to_peer_id, now_unix_us, wire};
+    use close_protocol::{
+        ControlMessage, FrameKind, GroupDigestHasher, GroupHeader, MAX_CONTROL_FRAME_BYTES,
+        MAX_OBJECT_BYTES, PeerHint, UNI_STREAM_VIDEO_GOP,
+    };
+
+    let book = AddressBook::new();
+    let signer = ChannelSigner::generate();
+    let channel_id = signer.channel_id();
+
+    let pub_node = PublisherNode::start(
+        local_config(4, None),
+        signer.clone(),
+        "正規配信（間引き攻撃検証）",
+        sample_configs(),
+    )
+    .await
+    .unwrap();
+    let pub_id = pub_node.peer_id();
+    book.insert(pub_id, pub_node.endpoint_addr()).await;
+    pub_node
+        .publish_group(1, TrackKind::Video, 1, make_keyframe_group(0, 512))
+        .await
+        .unwrap();
+
+    // 正規署名の #1(KF) と #3(delta) を用意し、#2 を間引いた攻撃用ストリームを作る。
+    let make_signed = |seq: u64, kf: bool| {
+        let header = GroupHeader {
+            channel_id,
+            track_id: 1,
+            kind: TrackKind::Video,
+            group_seq: seq,
+            config_version: 1,
+            created_at_us: now_unix_us(),
+        };
+        let obj = MediaObject {
+            object_seq: 0,
+            pts_us: (seq as i64) * 33_333,
+            dts_us: (seq as i64) * 33_333,
+            flags: if kf { FLAG_KEYFRAME } else { 0 },
+            payload: vec![if kf { 0xAA } else { 0x55 }; 256],
+        };
+        let mut hasher = GroupDigestHasher::new(&header);
+        hasher.update_object(&obj);
+        let (count, digest) = hasher.finalize();
+        let trailer = signer.sign_group_trailer(&header, count, digest);
+        (header, obj, trailer)
+    };
+    let (h1, o1, t1) = make_signed(1, true);
+    let (h3, o3, t3) = make_signed(3, false);
+
+    let rogue_ep = bind_endpoint(&local_config(4, None)).await.unwrap();
+    let rogue_id = endpoint_id_to_peer_id(rogue_ep.id());
+    book.insert(rogue_id, rogue_ep.addr()).await;
+
+    let rogue_ep_clone = rogue_ep.clone();
+    let rogue_task = tokio::spawn(async move {
+        let Some(incoming) = rogue_ep_clone.accept().await else {
+            return;
+        };
+        let Ok(conn) = incoming.await else {
+            return;
+        };
+        let Ok((mut ctrl_send, mut ctrl_recv)) = conn.accept_bi().await else {
+            return;
+        };
+        let Ok(ControlMessage::Hello { .. }) = wire::read_control(&mut ctrl_recv).await else {
+            return;
+        };
+        let _ = wire::write_control(
+            &mut ctrl_send,
+            &ControlMessage::Welcome {
+                peer_id: rogue_id,
+                channel_id,
+                title: "間引き偽装中継".into(),
+                depth: 1,
+                configs: sample_configs(),
+                hints: vec![PeerHint {
+                    peer_id: pub_id,
+                    depth: 0,
+                    relay_only: false,
+                    relay_url: None,
+                }],
+            },
+        )
+        .await;
+
+        if let Ok(mut send) = conn.open_uni().await {
+            let _ = send.write_all(&[UNI_STREAM_VIDEO_GOP]).await;
+            let _ = wire::write_frame(&mut send, FrameKind::GroupHeader, &h1, MAX_CONTROL_FRAME_BYTES).await;
+            let _ = wire::write_frame(&mut send, FrameKind::MediaObject, &o1, MAX_OBJECT_BYTES).await;
+            let _ = wire::write_frame(&mut send, FrameKind::GroupTrailer, &t1, MAX_CONTROL_FRAME_BYTES).await;
+            // #2 を間引いて #3(有効署名付き) を送出
+            let _ = wire::write_frame(&mut send, FrameKind::GroupHeader, &h3, MAX_CONTROL_FRAME_BYTES).await;
+            let _ = wire::write_frame(&mut send, FrameKind::MediaObject, &o3, MAX_OBJECT_BYTES).await;
+            let _ = wire::write_frame(&mut send, FrameKind::GroupTrailer, &t3, MAX_CONTROL_FRAME_BYTES).await;
+            let _ = send.finish();
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
+    });
+
+    let mut ticket = pub_node.invite_ticket();
+    ticket.entry = Some(rogue_id);
+    let (viewer, mut v_ev) =
+        SubscriberNode::connect_with_events(local_config(0, None), ticket, Some(book))
+            .await
+            .unwrap();
+
+    let mut saw_violation = false;
+    let mut saw_seq3 = false;
+    let mut recovered_from_pub = false;
+    let mut got_valid_gop1_from_pub = false;
+    let ok = tokio::time::timeout(Duration::from_secs(8), async {
+        while !(saw_violation && recovered_from_pub && got_valid_gop1_from_pub) {
+            match v_ev.recv().await {
+                Ok(NodeEvent::SecurityViolation { peer, .. }) if peer == rogue_id => {
+                    saw_violation = true;
+                }
+                Ok(NodeEvent::Connected { parent, .. }) if parent == pub_id => {
+                    recovered_from_pub = true;
+                }
+                Ok(NodeEvent::MediaGroup(g)) => {
+                    if g.header.group_seq == 3 {
+                        saw_seq3 = true;
+                    }
+                    if g.header.group_seq == 1 && recovered_from_pub {
+                        got_valid_gop1_from_pub = true;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        saw_violation && recovered_from_pub && got_valid_gop1_from_pub
+    })
+    .await
+    .unwrap_or(false);
+
+    viewer.shutdown().await;
+    rogue_task.abort();
+    let _ = tokio::time::timeout(Duration::from_secs(2), rogue_ep.close()).await;
+    pub_node.shutdown().await;
+
+    assert!(
+        !saw_seq3,
+        "間引かれた後の破損差分 #3 はデコーダへ絶対に渡されないこと"
+    );
+    assert!(
+        ok,
+        "GOP ストリーム内の連番間引きをセキュリティ違反として検知し正規親へフェイルオーバーできること (violation={saw_violation}, recovered={recovered_from_pub}, gop1={got_valid_gop1_from_pub})"
+    );
+}

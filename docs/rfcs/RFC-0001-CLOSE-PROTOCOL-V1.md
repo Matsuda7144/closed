@@ -110,11 +110,13 @@ Channel (ChannelId: Ed25519 PubKey)
 - 映像メタデータ（幅、高さ、フレームレート分子/分母）または音声メタデータ（サンプルレート、チャンネル数）
 
 ### 5.4 Group 境界の原則
-- **Video**: 論理単位は 1 GOP（キーフレーム先頭〜次のキーフレーム直前まで）とする。ライブ低遅延のため、1 GOP を先頭キーフレーム `Group`＋連番 `group_seq` の差分ミニチャンク `Group` 列へ分割送出することを許可する。
-  - **重要（破棄・復帰の単位）**: 分割送出時であっても **キャッシュ・破棄・復帰の整合単位は常に GOP** とする。1 GOP 内で 1 チャンクでも欠落・破棄が発生した場合、送信側・受信側ともに同一 GOP の残り差分チャンクをすべて破棄し、次のキーフレーム先頭 `Group` から再開する。
+- **Video**: 論理単位は 1 GOP（キーフレーム先頭〜次のキーフレーム直前まで）とする。ライブ低遅延のため、1 GOP を先頭キーフレーム `Group`＋連番 `group_seq` の差分ミニチャンク `Group` 列へ分割送出する。
+  - **1 Video GOP = 1 QUIC 単方向ストリーム（`UNI_STREAM_VIDEO_GOP = 0x03`）**: 同一 GOP に属する全ミニチャンク（`[GroupHeader][MediaObject*][GroupTrailer]` 列）は単一の単方向 QUIC ストリーム上で連続配送する。各 60ms ミニチャンクごとに Ed25519 + BLAKE3 署名を逐次検証するため、低遅延とデコーダ投入前の改ざん防止を両立しつつ、GOP 内の順序逆転・欠番バッファ超過を構造的に排除する。
+  - **受信側の厳格検証**: ストリーム先頭チャンクは `FLAG_KEYFRAME` が立っていること、2 チャンク目以降は同一 `track_id`・厳密連番（`group_seq == expected_seq`）・非キーフレームであること、および GOP 累積ペイロードが `MAX_GOP_STREAM_BYTES`（64 MiB）以下であることを検証する。違反時は `ERR_PROTOCOL_VIOLATION` で即切断・フェイルオーバーする。
+  - **破棄・復帰の単位**: 輻輳や送信中切替で 1 チャンクでも破棄された場合、ストリーム自体を `RESET_STREAM(ERR_GROUP_EXPIRED)` で中断し、次のキーフレームから新しい GOP ストリームを開始する。
   - ワイヤー形式には独立した `gop_id` を持たず、配信者が単調増加で署名付与する `group_seq` と先頭 `MediaObject.flags`（`FLAG_KEYFRAME`）の組み合わせで GOP 境界を一意に判定する。
-- **Audio**: 固定時間長（推奨: 200ms〜500ms）を 1 `Group` とする。
-- **Chat**: 個別メッセージまたは短時間のマイクロバッチを 1 `Group`（または専用ストリームのフレーム）として即時送出する。
+- **Audio**: 固定時間長（推奨: 200ms〜500ms）を 1 `Group` とし、`UNI_STREAM_MEDIA_GROUP = 0x01` で配送する。
+- **Chat**: 個別メッセージまたは短時間のマイクロバッチを 1 `Group`（または専用ストリーム `UNI_STREAM_CHAT_BROADCAST = 0x02`）として即時送出する。
 
 ### 5.5 改ざん検知（End-to-End 署名）
 何ホップの中継ピアを経由しても改ざん・なりすましを検知できるようにする。
@@ -134,8 +136,8 @@ Channel (ChannelId: Ed25519 PubKey)
 |---|---|---|---|
 | **Control Stream** | 双方向 1 本 / 接続 | 最高（Critical） | `Hello` / `Welcome`、`Subscribe` / `Unsubscribe`、`PeerHint`（親候補）、`Stats`、`ChatPost`、`Bye` |
 | **Chat Broadcast** | 単方向（高優先度・都度または持続） | 高（High） | 配信者署名済みのチャット配布・モデレーションイベント。映像輻輳時もブロックされない |
-| **Audio Group** | 単方向（1 Group = 1 UniStream） | 中高（Medium-High） | 音声グループ配送。映像より優先して音切れを防ぐ |
-| **Video Group** | 単方向（1 Group = 1 UniStream） | 中（Normal） | 映像 GOP 配送。送信遅延が閾値を超えた古い Group は即 `RESET_STREAM` で破棄 |
+| **Audio Group** | 単方向（1 Group = 1 UniStream, タグ `0x01`） | 中高（Medium-High） | 音声グループ配送。映像より優先して音切れを防ぐ |
+| **Video GOP** | 単方向（1 GOP = 1 UniStream, タグ `0x03`） | 中（Normal） | 映像 GOP 連続チャンク配送。新 GOP 到達時は旧ストリームを `FIN` または `RESET_STREAM` |
 
 ### 6.1 輻輳時の GOP スキップ規則
 - 各子ピアへの送信キュー（`pending`）および途中参加用 Video GOP キャッシュの上限は **チャンク個数ではなくバイト数** で管理する（既定値：キャッシュ 16 MiB、子ピア送信 `pending` 32 MiB、送信チャネル `video_tx` 最低 256 件）。
@@ -184,6 +186,10 @@ Channel (ChannelId: Ed25519 PubKey)
 ## 8. フレーミング・上限・セキュリティ境界
 
 ### 8.1 バイナリフレーミング（ドラフト）
+- 単方向ストリームは先頭 1 バイトの種別タグで多重化する：
+  - `0x01`（`UNI_STREAM_MEDIA_GROUP`）: 音声／メタデータ Group（後方互換の単一 Group 動画受信も継続サポート）
+  - `0x02`（`UNI_STREAM_CHAT_BROADCAST`）: 配信者署名済みチャット配布
+  - `0x03`（`UNI_STREAM_VIDEO_GOP`）: 1 Video GOP = 1 単方向ストリーム連続チャンク配送（各チャンク `[GroupHeader][MediaObject*][GroupTrailer]`）
 - すべてのメッセージ・ストリームは以下のエンベロープで包む。
   - `version: u8`（v1 は `0x01`）
   - `frame_type: u8`
@@ -199,6 +205,7 @@ Channel (ChannelId: Ed25519 PubKey)
 | `CodecConfig` 長 | 16 KiB | `Bye(InvalidConfig)` |
 | 単一 `Object`（フレーム）長 | 4 MiB | `Bye(FrameTooLarge)` |
 | 単一 `Group` 累積バイト長 | 32 MiB | Group 破棄／上流異常として報告 |
+| 1 Video GOP ストリーム累積バイト長 | 64 MiB | `STOP_SENDING(ERR_FRAME_TOO_LARGE)`／上流異常として報告 |
 | `ChatPost` 本文長 | 512 UTF-8 bytes | メッセージ拒否（接続は維持） |
 | チャット投稿レート | 配信者設定（既定例: 1 秒 1 件・バースト 3） | 超過分をドロップ／一時制限通知 |
 | `PeerHint` 候補数 / 1 通知 | 16 件 | 上限超過時は拒否 |

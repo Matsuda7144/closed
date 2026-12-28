@@ -79,6 +79,8 @@ pub struct NodeStats {
     pub groups_reset_expired: u64,
     /// 受信側で遅延到着の古い Video Group を `STOP_SENDING` スキップした回数。
     pub groups_skipped_expired: u64,
+    /// 送信側でオープンした Video GOP 単方向ストリーム数（1 GOP = 1 ストリームの計測用）。
+    pub video_gop_streams_opened: u64,
     pub chats_delivered: u64,
     pub security_violations: u64,
     /// 上流接続の経路サマリ（生 IP 非含有）。

@@ -659,6 +659,7 @@ impl PublisherHandle {
             groups_dropped_backpressure: self.state.children.dropped_groups(),
             groups_reset_expired: self.state.children.reset_expired_groups(),
             groups_skipped_expired: 0,
+            video_gop_streams_opened: self.state.children.video_gop_streams_opened(),
             chats_delivered: self.state.chats_delivered.load(Ordering::Relaxed),
             security_violations: 0,
             upstream_path: None,
@@ -843,6 +844,7 @@ async fn handle_publisher_downstream(
         initial_chats,
         state.children.reset_counter(),
         state.children.dropped_counter(),
+        state.children.gop_streams_counter(),
         state.config.child_video_pending_max_bytes,
         state.config.test_object_pacing,
     ));

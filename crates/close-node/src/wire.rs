@@ -12,11 +12,11 @@ use anyhow::{Context, Result, anyhow};
 use close_protocol::{
     ChannelId, ChatMessage, ControlMessage, ERR_FRAME_TOO_LARGE, ERR_GROUP_EXPIRED,
     ERR_INVALID_SIGNATURE, ERR_NORMAL_CLOSE, ERR_PROTOCOL_VIOLATION, FRAME_HEADER_LEN, FrameKind,
-    GroupDigestHasher, GroupHeader, GroupTrailer, MAX_CONTROL_FRAME_BYTES, MAX_GROUP_BYTES,
-    MAX_OBJECT_BYTES, MediaObject, PRIORITY_AUDIO, PRIORITY_CHAT, PRIORITY_VIDEO, PeerHint, PeerId,
-    ProtocolError, TrackKind, UNI_STREAM_CHAT_BROADCAST, UNI_STREAM_MEDIA_GROUP,
-    decode_frame_header, decode_frame_payload, encode_frame, verify_chat_message,
-    verify_group_trailer,
+    GroupDigestHasher, GroupHeader, GroupTrailer, MAX_CONTROL_FRAME_BYTES, MAX_GOP_STREAM_BYTES,
+    MAX_GROUP_BYTES, MAX_OBJECT_BYTES, MediaObject, PRIORITY_AUDIO, PRIORITY_CHAT, PRIORITY_VIDEO,
+    PeerHint, PeerId, ProtocolError, TrackKind, UNI_STREAM_CHAT_BROADCAST, UNI_STREAM_MEDIA_GROUP,
+    UNI_STREAM_VIDEO_GOP, decode_frame_header, decode_frame_payload, encode_frame,
+    verify_chat_message, verify_group_trailer,
 };
 use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
 use serde::Serialize;
@@ -221,6 +221,329 @@ pub async fn send_group_stream_cancellable(
 
     send.finish().context("Group ストリームの終了通知に失敗")?;
     Ok(GroupSendOutcome::Completed)
+}
+
+/// 1 Video GOP 用の単方向 QUIC ストリームをキャンセル監視付きでオープンし、種別タグを書き込む。
+pub async fn open_video_gop_stream_cancellable(
+    conn: &Connection,
+    mut cancel_rx: oneshot::Receiver<()>,
+) -> Result<Option<SendStream>> {
+    let mut send = tokio::select! {
+        biased;
+        _ = &mut cancel_rx => return Ok(None),
+        res = conn.open_uni() => res.context("Video GOP 用単方向ストリームのオープンに失敗")?,
+    };
+    let _ = send.set_priority(PRIORITY_VIDEO);
+    tokio::select! {
+        biased;
+        _ = &mut cancel_rx => {
+            let _ = send.reset(VarInt::from_u32(ERR_GROUP_EXPIRED));
+            return Ok(None);
+        }
+        res = send.write_all(&[UNI_STREAM_VIDEO_GOP]) => {
+            res?;
+        }
+    }
+    Ok(Some(send))
+}
+
+/// 既存の Video GOP 単方向ストリームへ 1 チャンク（`[GroupHeader][MediaObject*][GroupTrailer]`）を
+/// `finish()` せずに書き込む。キャンセル時は即 `RESET_STREAM(ERR_GROUP_EXPIRED)` を送る。
+pub async fn write_group_on_stream_cancellable(
+    mut send: SendStream,
+    group: &CompleteGroup,
+    mut cancel_rx: oneshot::Receiver<()>,
+    object_pacing: Option<Duration>,
+) -> Result<(Option<SendStream>, GroupSendOutcome)> {
+    tokio::select! {
+        biased;
+        _ = &mut cancel_rx => {
+            let _ = send.reset(VarInt::from_u32(ERR_GROUP_EXPIRED));
+            return Ok((None, GroupSendOutcome::ResetExpired));
+        }
+        res = write_frame(&mut send, FrameKind::GroupHeader, &group.header, MAX_CONTROL_FRAME_BYTES) => {
+            res?;
+        }
+    }
+
+    for obj in &group.objects {
+        tokio::select! {
+            biased;
+            _ = &mut cancel_rx => {
+                let _ = send.reset(VarInt::from_u32(ERR_GROUP_EXPIRED));
+                return Ok((None, GroupSendOutcome::ResetExpired));
+            }
+            res = write_frame(&mut send, FrameKind::MediaObject, obj, MAX_OBJECT_BYTES) => {
+                res?;
+            }
+        }
+
+        if let Some(delay) = object_pacing {
+            tokio::select! {
+                biased;
+                _ = &mut cancel_rx => {
+                    let _ = send.reset(VarInt::from_u32(ERR_GROUP_EXPIRED));
+                    return Ok((None, GroupSendOutcome::ResetExpired));
+                }
+                _ = tokio::time::sleep(delay) => {}
+            }
+        }
+    }
+
+    tokio::select! {
+        biased;
+        _ = &mut cancel_rx => {
+            let _ = send.reset(VarInt::from_u32(ERR_GROUP_EXPIRED));
+            return Ok((None, GroupSendOutcome::ResetExpired));
+        }
+        res = write_frame(&mut send, FrameKind::GroupTrailer, &group.trailer, MAX_CONTROL_FRAME_BYTES) => {
+            res?;
+        }
+    }
+
+    Ok((Some(send), GroupSendOutcome::Completed))
+}
+
+/// 新しい Video GOP ストリームをオープンし、先頭キーフレームチャンクを書き込む（1 本の `cancel_rx` で一貫制御）。
+async fn send_on_new_video_gop_stream_cancellable(
+    conn: &Connection,
+    group: &CompleteGroup,
+    mut cancel_rx: oneshot::Receiver<()>,
+    object_pacing: Option<Duration>,
+    gop_streams_counter: &AtomicU64,
+) -> Result<(Option<SendStream>, GroupSendOutcome)> {
+    let mut send = tokio::select! {
+        biased;
+        _ = &mut cancel_rx => return Ok((None, GroupSendOutcome::ResetExpired)),
+        res = conn.open_uni() => res.context("Video GOP 用単方向ストリームのオープンに失敗")?,
+    };
+    let _ = send.set_priority(PRIORITY_VIDEO);
+    tokio::select! {
+        biased;
+        _ = &mut cancel_rx => {
+            let _ = send.reset(VarInt::from_u32(ERR_GROUP_EXPIRED));
+            return Ok((None, GroupSendOutcome::ResetExpired));
+        }
+        res = send.write_all(&[UNI_STREAM_VIDEO_GOP]) => {
+            res?;
+        }
+    }
+    gop_streams_counter.fetch_add(1, Ordering::Relaxed);
+    write_group_on_stream_cancellable(send, group, cancel_rx, object_pacing).await
+}
+
+/// `UNI_STREAM_VIDEO_GOP` から 1 チャンク読み込んだ結果。
+#[derive(Debug)]
+pub enum RecvGopChunkOutcome {
+    /// 署名検証と連番・キーフレーム構造検証を通過したチャンク。
+    Chunk(CompleteGroup),
+    /// 正常な GOP ストリーム終端（FIN）。
+    EndOfGop,
+    /// `RESET_STREAM(ERR_GROUP_EXPIRED)` または新キーフレーム到達済みのためスキップ。
+    SkippedExpired,
+}
+
+/// `UNI_STREAM_VIDEO_GOP` ストリームから 1 チャンクを受信し、署名・GOP 構造・連番・上限を厳格検証する。
+pub async fn recv_video_gop_chunk(
+    recv: &mut RecvStream,
+    expected_channel: ChannelId,
+    expected_track_and_seq: Option<(u16, u64)>,
+    latest_keyframe_seq: &Arc<RwLock<HashMap<u16, u64>>>,
+    gop_total_bytes: &mut usize,
+) -> Result<RecvGopChunkOutcome> {
+    let mut hdr_buf = [0u8; FRAME_HEADER_LEN];
+    match recv.read_exact(&mut hdr_buf).await {
+        Ok(()) => {}
+        Err(iroh::endpoint::ReadExactError::FinishedEarly(0))
+            if expected_track_and_seq.is_some() =>
+        {
+            return Ok(RecvGopChunkOutcome::EndOfGop);
+        }
+        Err(e) if is_group_expired_reset(&e) => {
+            return Ok(RecvGopChunkOutcome::SkippedExpired);
+        }
+        Err(e) => {
+            return Err(e).context("Video GOP チャンクヘッダの読み込みに失敗しました");
+        }
+    }
+
+    let gh_frame = match decode_frame_header(&hdr_buf, MAX_CONTROL_FRAME_BYTES) {
+        Ok(h) => h,
+        Err(e) => {
+            let code = match e {
+                ProtocolError::FrameTooLarge { .. } => ERR_FRAME_TOO_LARGE,
+                _ => ERR_PROTOCOL_VIOLATION,
+            };
+            let _ = recv.stop(VarInt::from_u32(code));
+            return Err(anyhow!("プロトコル違反: GroupHeader フレーム解析失敗: {e}"));
+        }
+    };
+    if gh_frame.kind != FrameKind::GroupHeader {
+        let _ = recv.stop(VarInt::from_u32(ERR_PROTOCOL_VIOLATION));
+        return Err(anyhow!(
+            "プロトコル違反: Video GOP ストリームで GroupHeader 以外を受信 ({:?})",
+            gh_frame.kind
+        ));
+    }
+
+    let mut gh_payload = vec![0u8; gh_frame.payload_len];
+    if let Err(e) = recv.read_exact(&mut gh_payload).await {
+        if is_group_expired_reset(&e) {
+            return Ok(RecvGopChunkOutcome::SkippedExpired);
+        }
+        return Err(e).context("Video GOP GroupHeader ペイロード読み込みに失敗しました");
+    }
+    let header: GroupHeader = decode_frame_payload(&gh_payload).map_err(|e| {
+        let _ = recv.stop(VarInt::from_u32(ERR_PROTOCOL_VIOLATION));
+        anyhow!("プロトコル違反: GroupHeader デコード失敗: {e}")
+    })?;
+
+    if header.channel_id != expected_channel {
+        let _ = recv.stop(VarInt::from_u32(ERR_INVALID_SIGNATURE));
+        return Err(ProtocolError::InvalidSignature("GroupHeader の ChannelId 不一致").into());
+    }
+    if header.kind != TrackKind::Video {
+        let _ = recv.stop(VarInt::from_u32(ERR_PROTOCOL_VIOLATION));
+        return Err(anyhow!(
+            "プロトコル違反: Video GOP ストリームに非 Video トラック ({:?}) が含まれています",
+            header.kind
+        ));
+    }
+
+    if let Some((exp_track, exp_seq)) = expected_track_and_seq {
+        if header.track_id != exp_track || header.group_seq != exp_seq {
+            let _ = recv.stop(VarInt::from_u32(ERR_PROTOCOL_VIOLATION));
+            return Err(anyhow!(
+                "プロトコル違反: GOP ストリーム内のトラックまたは連番が不整合 (expected track={exp_track} seq={exp_seq}, actual track={} seq={})",
+                header.track_id,
+                header.group_seq
+            ));
+        }
+    } else {
+        let map = latest_keyframe_seq.read().await;
+        if let Some(&latest_kf) = map.get(&header.track_id) {
+            if header.group_seq < latest_kf {
+                let _ = recv.stop(VarInt::from_u32(ERR_GROUP_EXPIRED));
+                return Ok(RecvGopChunkOutcome::SkippedExpired);
+            }
+        }
+    }
+
+    let mut hasher = GroupDigestHasher::new(&header);
+    let mut objects = Vec::new();
+    let mut chunk_bytes: usize = 0;
+
+    loop {
+        let mut elem_hdr = [0u8; FRAME_HEADER_LEN];
+        if let Err(e) = recv.read_exact(&mut elem_hdr).await {
+            if is_group_expired_reset(&e) {
+                return Ok(RecvGopChunkOutcome::SkippedExpired);
+            }
+            return Err(e).context("Video GOP 要素ヘッダの読み込みに失敗しました");
+        }
+
+        let fh = decode_frame_header(&elem_hdr, MAX_OBJECT_BYTES).map_err(|e| {
+            let _ = recv.stop(VarInt::from_u32(ERR_FRAME_TOO_LARGE));
+            e
+        })?;
+
+        match fh.kind {
+            FrameKind::MediaObject => {
+                chunk_bytes = chunk_bytes.saturating_add(fh.payload_len);
+                *gop_total_bytes = gop_total_bytes.saturating_add(fh.payload_len);
+                if chunk_bytes > MAX_GROUP_BYTES {
+                    let _ = recv.stop(VarInt::from_u32(ERR_FRAME_TOO_LARGE));
+                    return Err(ProtocolError::GroupTooLarge {
+                        len: chunk_bytes,
+                        max: MAX_GROUP_BYTES,
+                    }
+                    .into());
+                }
+                if *gop_total_bytes > MAX_GOP_STREAM_BYTES {
+                    let _ = recv.stop(VarInt::from_u32(ERR_FRAME_TOO_LARGE));
+                    return Err(ProtocolError::GroupTooLarge {
+                        len: *gop_total_bytes,
+                        max: MAX_GOP_STREAM_BYTES,
+                    }
+                    .into());
+                }
+                let mut payload = vec![0u8; fh.payload_len];
+                if let Err(e) = recv.read_exact(&mut payload).await {
+                    if is_group_expired_reset(&e) {
+                        return Ok(RecvGopChunkOutcome::SkippedExpired);
+                    }
+                    return Err(e).context("Video GOP MediaObject ペイロード読み込みに失敗しました");
+                }
+                let obj: MediaObject = decode_frame_payload(&payload)?;
+                hasher.update_object(&obj);
+                objects.push(obj);
+            }
+            FrameKind::GroupTrailer => {
+                if fh.payload_len > MAX_CONTROL_FRAME_BYTES {
+                    let _ = recv.stop(VarInt::from_u32(ERR_FRAME_TOO_LARGE));
+                    return Err(ProtocolError::FrameTooLarge {
+                        len: fh.payload_len,
+                        max: MAX_CONTROL_FRAME_BYTES,
+                    }
+                    .into());
+                }
+                let mut payload = vec![0u8; fh.payload_len];
+                if let Err(e) = recv.read_exact(&mut payload).await {
+                    if is_group_expired_reset(&e) {
+                        return Ok(RecvGopChunkOutcome::SkippedExpired);
+                    }
+                    return Err(e).context("Video GOP GroupTrailer ペイロード読み込みに失敗しました");
+                }
+                let trailer: GroupTrailer = decode_frame_payload(&payload)?;
+                let (count, digest) = hasher.finalize();
+                if let Err(e) =
+                    verify_group_trailer(expected_channel, &header, count, digest, &trailer)
+                {
+                    let _ = recv.stop(VarInt::from_u32(ERR_INVALID_SIGNATURE));
+                    return Err(e.into());
+                }
+
+                // 署名検証成功後に GOP 境界構造（先頭=KF、非先頭=非KF）を厳格検証する。
+                let is_kf = objects.first().is_some_and(|o| o.is_keyframe());
+                if expected_track_and_seq.is_none() {
+                    if !is_kf {
+                        let _ = recv.stop(VarInt::from_u32(ERR_PROTOCOL_VIOLATION));
+                        return Err(anyhow!(
+                            "プロトコル違反: Video GOP ストリーム先頭がキーフレームではありません (seq={})",
+                            header.group_seq
+                        ));
+                    }
+                    let mut map = latest_keyframe_seq.write().await;
+                    if let Some(entry) = map.get_mut(&header.track_id) {
+                        if header.group_seq > *entry {
+                            *entry = header.group_seq;
+                        }
+                    } else if map.len() < 16 {
+                        map.insert(header.track_id, header.group_seq);
+                    }
+                } else if is_kf {
+                    let _ = recv.stop(VarInt::from_u32(ERR_PROTOCOL_VIOLATION));
+                    return Err(anyhow!(
+                        "プロトコル違反: Video GOP ストリーム途中に別キーフレームが混入しました (seq={})",
+                        header.group_seq
+                    ));
+                }
+
+                return Ok(RecvGopChunkOutcome::Chunk(CompleteGroup {
+                    header,
+                    objects,
+                    trailer,
+                }));
+            }
+            other => {
+                let _ = recv.stop(VarInt::from_u32(ERR_PROTOCOL_VIOLATION));
+                return Err(anyhow!(
+                    "プロトコル違反: Video GOP ストリーム内に想定外のフレーム種別: {:?}",
+                    other
+                ));
+            }
+        }
+    }
 }
 
 /// 1 つの `ChatMessage` を新しい高優先度単方向 QUIC ストリームで送信する。
@@ -433,6 +756,7 @@ pub struct ChildRegistry {
     child_queue_capacity: usize,
     dropped_groups: Arc<AtomicU64>,
     reset_expired_groups: Arc<AtomicU64>,
+    video_gop_streams_opened: Arc<AtomicU64>,
     /// 途中参加用に保持する映像トラックごとの最新完全 GOP キャッシュ（バイト上限付き）。
     video_caches: Arc<RwLock<HashMap<u16, VideoGopCache>>>,
     video_cache_max_bytes: usize,
@@ -475,6 +799,7 @@ impl ChildRegistry {
             child_queue_capacity: child_queue_capacity.max(1),
             dropped_groups: Arc::new(AtomicU64::new(0)),
             reset_expired_groups: Arc::new(AtomicU64::new(0)),
+            video_gop_streams_opened: Arc::new(AtomicU64::new(0)),
             video_caches: Arc::new(RwLock::new(HashMap::new())),
             video_cache_max_bytes: video_cache_max_bytes.max(1),
             latest_groups: Arc::new(RwLock::new(HashMap::new())),
@@ -507,6 +832,16 @@ impl ChildRegistry {
     /// 破棄カウンタへの共有ハンドルを返す。
     pub fn dropped_counter(&self) -> Arc<AtomicU64> {
         self.dropped_groups.clone()
+    }
+
+    /// 送信側でオープンした Video GOP 単方向ストリーム数を返す。
+    pub fn video_gop_streams_opened(&self) -> u64 {
+        self.video_gop_streams_opened.load(Ordering::Relaxed)
+    }
+
+    /// Video GOP 単方向ストリーム数カウンタへの共有ハンドルを返す。
+    pub fn gop_streams_counter(&self) -> Arc<AtomicU64> {
+        self.video_gop_streams_opened.clone()
     }
 
     /// 接続中の各子ピアのプライバシー安全な経路サマリを返す（生 IP 非含有）。
@@ -770,6 +1105,7 @@ pub fn spawn_child_writer(
     initial_chats: Vec<ChatMessage>,
     reset_counter: Arc<AtomicU64>,
     dropped_counter: Arc<AtomicU64>,
+    gop_streams_counter: Arc<AtomicU64>,
     video_pending_max_bytes: usize,
     object_pacing: Option<Duration>,
 ) -> tokio::task::JoinHandle<()> {
@@ -784,15 +1120,18 @@ pub fn spawn_child_writer(
             }
         }
 
-        // 1. 映像直列送出タスク（同時オープン UniStream は最大 1 本・バイト上限超過時は GOP 単位で破棄）
+        // 1. 映像 GOP ストリーム直列送出タスク（1 Video GOP = 1 QUIC 単方向ストリーム）
         let v_conn = conn.clone();
         let v_counter = reset_counter.clone();
         let v_dropped = dropped_counter.clone();
+        let v_gop_streams = gop_streams_counter.clone();
         let pending_limit = video_pending_max_bytes.max(1);
         let video_task = AbortOnDrop(tokio::spawn(async move {
             let mut pending: VecDeque<(Arc<CompleteGroup>, usize)> = VecDeque::new();
             let mut pending_bytes: usize = 0;
             let mut broken_current_gop = false;
+            // トラックごとの現在オープン中の Video GOP 送出ストリーム。
+            let mut active_streams: HashMap<u16, SendStream> = HashMap::new();
             // 初期キャッシュと video_rx の境界で重複投入された Group（特にキーフレーム）をスキップするための最大 seq。
             let mut initial_max_seq: HashMap<u16, u64> = HashMap::new();
             for g in initial_video {
@@ -830,22 +1169,45 @@ pub fn spawn_child_writer(
                 };
 
                 let _ = group_bytes;
+                let track_id = group.header.track_id;
                 let starts_kf = group.objects.first().is_some_and(|o| o.is_keyframe());
                 if broken_current_gop && !starts_kf {
                     v_dropped.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
+                // 途中参加でキャッシュが空／超過だった場合、最初のキーフレーム到達まで何も送らない。
+                if !starts_kf && !active_streams.contains_key(&track_id) {
+                    continue;
+                }
                 if starts_kf {
                     broken_current_gop = false;
+                    // 直前 GOP が正常完了して開いたままだった場合は FIN で閉じる。
+                    if let Some(mut prev) = active_streams.remove(&track_id) {
+                        let _ = prev.finish();
+                    }
                 }
 
                 let (cancel_tx, cancel_rx) = oneshot::channel();
-                let mut send_fut = Box::pin(send_group_stream_cancellable(
-                    &v_conn,
-                    &group,
-                    cancel_rx,
-                    object_pacing,
-                ));
+                let mut send_fut = if starts_kf {
+                    let conn_ref = &v_conn;
+                    let group_ref = &group;
+                    let counter_ref = v_gop_streams.as_ref();
+                    Box::pin(send_on_new_video_gop_stream_cancellable(
+                        conn_ref,
+                        group_ref,
+                        cancel_rx,
+                        object_pacing,
+                        counter_ref,
+                    )) as Pin<Box<dyn Future<Output = Result<(Option<SendStream>, GroupSendOutcome)>> + Send + '_>>
+                } else {
+                    let stream = active_streams.remove(&track_id).expect("active_streams contains track_id");
+                    Box::pin(write_group_on_stream_cancellable(
+                        stream,
+                        &group,
+                        cancel_rx,
+                        object_pacing,
+                    )) as Pin<Box<dyn Future<Output = Result<(Option<SendStream>, GroupSendOutcome)>> + Send + '_>>
+                };
                 let mut cancel_tx = Some(cancel_tx);
                 let mut conn_broken = false;
 
@@ -854,10 +1216,17 @@ pub fn spawn_child_writer(
                         biased;
                         res = &mut send_fut => {
                             match res {
-                                Ok(GroupSendOutcome::Completed) => {}
-                                Ok(GroupSendOutcome::ResetExpired) => {
+                                Ok((Some(stream), GroupSendOutcome::Completed)) => {
+                                    active_streams.insert(track_id, stream);
+                                }
+                                Ok((None, GroupSendOutcome::ResetExpired)) => {
                                     v_counter.fetch_add(1, Ordering::Relaxed);
                                 }
+                                Ok((Some(mut stream), GroupSendOutcome::ResetExpired)) => {
+                                    let _ = stream.reset(VarInt::from_u32(ERR_GROUP_EXPIRED));
+                                    v_counter.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Ok((None, GroupSendOutcome::Completed)) => {}
                                 Err(_) => {
                                     conn_broken = true;
                                 }
@@ -880,6 +1249,9 @@ pub fn spawn_child_writer(
                                     let next_bytes = group_payload_bytes(&next_group);
                                     if is_kf_start {
                                         // 新しい GOP が来たため旧 GOP の未送出チャンクを破棄し、送信中も即 RESET。
+                                        if let Some(mut prev) = active_streams.remove(&next_group.header.track_id) {
+                                            let _ = prev.reset(VarInt::from_u32(ERR_GROUP_EXPIRED));
+                                        }
                                         broken_current_gop = false;
                                         pending.clear();
                                         pending.push_back((next_group, next_bytes));
@@ -896,6 +1268,9 @@ pub fn spawn_child_writer(
                                         pending_bytes = 0;
                                         broken_current_gop = true;
                                         v_dropped.fetch_add(cleared + 1, Ordering::Relaxed);
+                                        for (_, mut s) in active_streams.drain() {
+                                            let _ = s.reset(VarInt::from_u32(ERR_GROUP_EXPIRED));
+                                        }
                                         if let Some(tx) = cancel_tx.take() {
                                             let _ = tx.send(());
                                         }
@@ -919,6 +1294,10 @@ pub fn spawn_child_writer(
                 if conn_broken {
                     break;
                 }
+            }
+
+            for (_, mut s) in active_streams.drain() {
+                let _ = s.finish();
             }
         }));
 

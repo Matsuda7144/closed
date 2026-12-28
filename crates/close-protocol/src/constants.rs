@@ -12,6 +12,9 @@ pub const UNI_STREAM_MEDIA_GROUP: u8 = 0x01;
 /// 単方向ストリーム先頭の種別タグ：配信者署名済みチャット配布。
 pub const UNI_STREAM_CHAT_BROADCAST: u8 = 0x02;
 
+/// 単方向ストリーム先頭の種別タグ：1 Video GOP = 1 ストリーム連続チャンク配送。
+pub const UNI_STREAM_VIDEO_GOP: u8 = 0x03;
+
 // ---------------------------------------------------------------------------
 // RFC-0001 §8.2 ハード上限（DoS 対策）
 // ---------------------------------------------------------------------------
@@ -27,6 +30,9 @@ pub const MAX_OBJECT_BYTES: usize = 4 * 1024 * 1024;
 
 /// 単一 `Group` 累積ペイロードの最大バイト長（32 MiB）。
 pub const MAX_GROUP_BYTES: usize = 32 * 1024 * 1024;
+
+/// 1 Video GOP ストリーム累積ペイロードの最大バイト長（64 MiB）。
+pub const MAX_GOP_STREAM_BYTES: usize = 64 * 1024 * 1024;
 
 /// チャット本文の最大長（512 UTF-8 bytes）。
 pub const MAX_CHAT_TEXT_BYTES: usize = 512;
