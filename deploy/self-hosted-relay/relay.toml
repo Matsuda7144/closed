@@ -1,0 +1,26 @@
+# 自前 iroh-relay 設定サンプル（Closed / close/1 用）
+# 必須: HTTPS 終端用の有効なドメイン名と TLS 証明書（Let's Encrypt 等）
+
+enable_relay = true
+http_bind_addr = "[::]:80"
+
+# STUN（NAT 種別判定・ホールパンチ補助）
+enable_stun = true
+
+# メトリクス（不要なら false、公開しない場合は 127.0.0.1 に限定）
+enable_metrics = false
+
+[tls]
+# 本番運用では Let's Encrypt 等の有効な証明書ファイルを指定（auto / manual）
+cert_mode = "Manual"
+manual_cert_path = "/certs/fullchain.pem"
+manual_key_path = "/certs/privkey.pem"
+https_bind_addr = "[::]:443"
+hostname = "relay.example.com"
+
+# 自動証明書取得（Let's Encrypt）を使う場合は上記を差し替えて以下のように設定可能:
+# cert_mode = "LetsEncrypt"
+# hostname = "relay.example.com"
+# contact = "admin@example.com"
+# prod_tls = true
+# https_bind_addr = "[::]:443"

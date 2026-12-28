@@ -776,6 +776,55 @@ public sealed class Phase2EndToEndTests
         Assert.Equal(0, defaults.ViewPrivacyIndex);
     }
 
+    [Fact]
+    public void RelayServerProbe_ValidatesUrlRulesMatchingRustCore()
+    {
+        Assert.True(Closed.Core.Network.RelayServerProbe.TryValidateUrl("", out var emptyUri, out _));
+        Assert.Null(emptyUri);
+        Assert.True(Closed.Core.Network.RelayServerProbe.TryValidateUrl("https://relay.example.com", out var httpsUri, out _));
+        Assert.Equal("relay.example.com", httpsUri?.Host);
+        Assert.True(Closed.Core.Network.RelayServerProbe.TryValidateUrl("http://localhost:3340", out var localUri, out _));
+        Assert.Equal("localhost", localUri?.Host);
+
+        Assert.False(Closed.Core.Network.RelayServerProbe.TryValidateUrl("http://relay.example.com", out _, out _));
+        Assert.False(Closed.Core.Network.RelayServerProbe.TryValidateUrl("https://1.2.3.4", out _, out _));
+        Assert.False(Closed.Core.Network.RelayServerProbe.TryValidateUrl("https://[::1]", out _, out _));
+        Assert.False(Closed.Core.Network.RelayServerProbe.TryValidateUrl("https://user:pass@relay.example.com", out _, out _));
+    }
+
+    [Fact]
+    public async Task RelayServerProbe_ProbeAsync_ReportsSuccessRttAndHandlesErrors()
+    {
+        using var okInvoker = new System.Net.Http.HttpMessageInvoker(
+            new StubHttpMessageHandler(_ => new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK)));
+        var ok = await Closed.Core.Network.RelayServerProbe.ProbeAsync("https://relay.example.com", okInvoker);
+        Assert.True(ok.Succeeded);
+        Assert.Equal(200, ok.StatusCode);
+        Assert.NotNull(ok.RttMs);
+        Assert.Contains("relay.example.com", ok.Message);
+
+        using var errInvoker = new System.Net.Http.HttpMessageInvoker(
+            new StubHttpMessageHandler(_ => new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.ServiceUnavailable)));
+        var err = await Closed.Core.Network.RelayServerProbe.ProbeAsync("https://relay.example.com", errInvoker);
+        Assert.False(err.Succeeded);
+        Assert.Equal(503, err.StatusCode);
+
+        using var throwInvoker = new System.Net.Http.HttpMessageInvoker(
+            new StubHttpMessageHandler(_ => throw new System.Net.Http.HttpRequestException("connection refused")));
+        var failed = await Closed.Core.Network.RelayServerProbe.ProbeAsync("https://relay.example.com", throwInvoker);
+        Assert.False(failed.Succeeded);
+    }
+
+    private sealed class StubHttpMessageHandler(
+        Func<System.Net.Http.HttpRequestMessage, System.Net.Http.HttpResponseMessage> handler)
+        : System.Net.Http.HttpMessageHandler
+    {
+        protected override Task<System.Net.Http.HttpResponseMessage> SendAsync(
+            System.Net.Http.HttpRequestMessage request,
+            CancellationToken cancellationToken) =>
+            Task.FromResult(handler(request));
+    }
+
     private sealed class SyncProgress(Action<LibMpvSetupProgress> onReport) : IProgress<LibMpvSetupProgress>
     {
         public void Report(LibMpvSetupProgress value) => onReport(value);

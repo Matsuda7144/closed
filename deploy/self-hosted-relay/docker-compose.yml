@@ -1,0 +1,16 @@
+services:
+  iroh-relay:
+    image: n0computer/iroh-relay:latest
+    container_name: closed-iroh-relay
+    restart: unless-stopped
+    command: ["--config-path", "/etc/iroh-relay/relay.toml"]
+    ports:
+      - "80:80/tcp"
+      - "443:443/tcp"
+      - "3478:3478/udp"
+    volumes:
+      - ./relay.toml:/etc/iroh-relay/relay.toml:ro
+      # Let's Encrypt 等の証明書配置先（Manual モード時）
+      - ./certs:/certs:ro
+      # LetsEncrypt 自動取得モードを使う場合の永続化先
+      - ./letsencrypt:/root/.cache/iroh-relay

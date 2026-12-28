@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using Closed.Core.Interop;
 using Closed.Core.Media;
+using Closed.Core.Network;
 using Closed.Core.Playback;
 using Closed.Core.Settings;
 using Closed.Windows.Playback;
@@ -34,6 +35,14 @@ public sealed class MainForm : Form
     };
     private readonly NumericUpDown _numViewMaxChildren = MakeNumeric(0, 64, 4);
     private readonly TextBox _txtViewRelayUrl = MakeTextBox();
+    private readonly Button _btnProbeViewRelay = MakeInlineButton("疎通確認", 72);
+    private readonly Label _lblViewRelayStatus = new()
+    {
+        AutoSize = true,
+        ForeColor = ClosedTheme.HeaderMeta,
+        Padding = new Padding(4, 0, 4, 2),
+        Visible = false,
+    };
     private readonly TextBox _txtLibMpvPath = MakeTextBox();
     private readonly Button _btnInstallMpv = MakeInlineButton("公式 libmpv 導入", 116);
     private readonly Label _lblMpvStatus = new()
@@ -60,6 +69,14 @@ public sealed class MainForm : Form
     };
     private readonly NumericUpDown _numPubMaxChildren = MakeNumeric(1, 64, 4);
     private readonly TextBox _txtPubRelayUrl = MakeTextBox();
+    private readonly Button _btnProbePubRelay = MakeInlineButton("疎通確認", 72);
+    private readonly Label _lblPubRelayStatus = new()
+    {
+        AutoSize = true,
+        ForeColor = ClosedTheme.HeaderMeta,
+        Padding = new Padding(4, 0, 4, 2),
+        Visible = false,
+    };
     private readonly NumericUpDown _numRtmpPort = MakeNumeric(1024, 65535, 1935);
     private readonly TextBox _txtStreamKey = MakeTextBox();
     private readonly TextBox _txtObsUrl = MakeReadOnlyTextBox();
@@ -372,8 +389,15 @@ public sealed class MainForm : Form
         form.Controls.Add(_lblViewPrivacyNote, 1, 2);
         form.SetColumnSpan(_lblViewPrivacyNote, 2);
 
-        AddRow(3, "リレーURL(任意):", _txtViewRelayUrl);
-        AddRow(4, "チャット表示名:", _txtDefaultName);
+        _txtViewRelayUrl.PlaceholderText = "https://relay.example.com（空欄時は公開リレー）";
+        _btnProbeViewRelay.Click += async (_, _) => await ProbeRelayAsync(_txtViewRelayUrl, _btnProbeViewRelay, _lblViewRelayStatus, logToPublisher: false);
+        AddRow(3, "リレーURL(任意):", _txtViewRelayUrl, _btnProbeViewRelay);
+
+        form.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        form.Controls.Add(_lblViewRelayStatus, 1, 4);
+        form.SetColumnSpan(_lblViewRelayStatus, 2);
+
+        AddRow(5, "チャット表示名:", _txtDefaultName);
 
         var btnBrowse = MakeInlineButton("参照...", 58);
         btnBrowse.Click += (_, _) => BrowseLibMpv();
@@ -388,10 +412,10 @@ public sealed class MainForm : Form
         };
         mpvActions.Controls.Add(btnBrowse);
         mpvActions.Controls.Add(_btnInstallMpv);
-        AddRow(5, "libmpv-2.dll:", _txtLibMpvPath, mpvActions);
+        AddRow(6, "libmpv-2.dll:", _txtLibMpvPath, mpvActions);
 
         form.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        form.Controls.Add(_lblMpvStatus, 1, 6);
+        form.Controls.Add(_lblMpvStatus, 1, 7);
         form.SetColumnSpan(_lblMpvStatus, 2);
 
         var actions = new FlowLayoutPanel
@@ -422,7 +446,9 @@ public sealed class MainForm : Form
         {
             var maxW = Math.Max(160, root.ClientSize.Width - 12);
             hint.MaximumSize = new Size(maxW, 0);
-            _lblViewPrivacyNote.MaximumSize = new Size(Math.Max(140, root.ClientSize.Width - 130), 0);
+            var fieldNoteW = Math.Max(140, root.ClientSize.Width - 130);
+            _lblViewPrivacyNote.MaximumSize = new Size(fieldNoteW, 0);
+            _lblViewRelayStatus.MaximumSize = new Size(fieldNoteW, 0);
         }
         root.SizeChanged += (_, _) => UpdateHintWidth();
         page.SizeChanged += (_, _) => UpdateHintWidth();
@@ -488,11 +514,17 @@ public sealed class MainForm : Form
         form.Controls.Add(_lblPubPrivacyNote, 1, 2);
         form.SetColumnSpan(_lblPubPrivacyNote, 2);
 
-        AddRow(3, "リレーURL(任意):", _txtPubRelayUrl);
+        _txtPubRelayUrl.PlaceholderText = "https://relay.example.com（空欄時は公開リレー）";
+        _btnProbePubRelay.Click += async (_, _) => await ProbeRelayAsync(_txtPubRelayUrl, _btnProbePubRelay, _lblPubRelayStatus, logToPublisher: true);
+        AddRow(3, "リレーURL(任意):", _txtPubRelayUrl, _btnProbePubRelay);
+
+        form.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        form.Controls.Add(_lblPubRelayStatus, 1, 4);
+        form.SetColumnSpan(_lblPubRelayStatus, 2);
 
         var btnCopyObs = MakeInlineButton("コピー", 58);
         btnCopyObs.Click += (_, _) => CopyText(_txtObsUrl.Text);
-        AddRow(4, "OBS サーバー:", _txtObsUrl, btnCopyObs);
+        AddRow(5, "OBS サーバー:", _txtObsUrl, btnCopyObs);
 
         var btnToggleKey = MakeInlineButton("表示", 58);
         btnToggleKey.Click += (_, _) =>
@@ -512,15 +544,17 @@ public sealed class MainForm : Form
         };
         keyActions.Controls.Add(btnToggleKey);
         keyActions.Controls.Add(btnCopyKey);
-        AddRow(5, "ストリームキー:", _txtStreamKey, keyActions);
+        AddRow(6, "ストリームキー:", _txtStreamKey, keyActions);
 
         var btnCopyTicket = MakeInlineButton("コピー", 58);
         btnCopyTicket.Click += (_, _) => CopyText(_txtShareTicket.Text);
-        AddRow(6, "招待チケット:", _txtShareTicket, btnCopyTicket);
+        AddRow(7, "招待チケット:", _txtShareTicket, btnCopyTicket);
 
         void UpdatePubNoteWidth()
         {
-            _lblPubPrivacyNote.MaximumSize = new Size(Math.Max(140, root.ClientSize.Width - 130), 0);
+            var fieldNoteW = Math.Max(140, root.ClientSize.Width - 130);
+            _lblPubPrivacyNote.MaximumSize = new Size(fieldNoteW, 0);
+            _lblPubRelayStatus.MaximumSize = new Size(fieldNoteW, 0);
         }
         root.SizeChanged += (_, _) => UpdatePubNoteWidth();
         page.SizeChanged += (_, _) => UpdatePubNoteWidth();
@@ -925,7 +959,10 @@ public sealed class MainForm : Form
             _btnStopPub.Enabled = true;
             _btnWatchSelf.Enabled = true;
             _lblPubStatus.Text = $"配信待機中 (IP広告={info.AdvertisedIp})";
-            AppendPubLog($"招待チケット発行完了 (advertised_ip={info.AdvertisedIp})");
+            var relayText = RelayServerProbe.TryValidateUrl(_txtPubRelayUrl.Text, out var relayUri, out _) && relayUri is not null
+                ? $"自前 ({relayUri.Host})"
+                : "公開リレー (n0)";
+            AppendPubLog($"招待チケット発行完了 (advertised_ip={info.AdvertisedIp}, リレー: {relayText})");
         }
         catch (Exception ex)
         {
@@ -1541,6 +1578,35 @@ public sealed class MainForm : Form
         TextAlign = ContentAlignment.MiddleLeft,
         Padding = new Padding(2, 6, 4, 2),
     };
+
+    private async Task ProbeRelayAsync(TextBox txtUrl, Button btnProbe, Label lblStatus, bool logToPublisher)
+    {
+        btnProbe.Enabled = false;
+        lblStatus.Visible = true;
+        lblStatus.ForeColor = ClosedTheme.HeaderMeta;
+        lblStatus.Text = "リレーサーバーの疎通を確認しています…";
+        try
+        {
+            var result = await RelayServerProbe.ProbeAsync(txtUrl.Text);
+            if (IsDisposed)
+            {
+                return;
+            }
+            lblStatus.ForeColor = result.Succeeded ? ClosedTheme.HeaderName : ClosedTheme.PublisherBadge;
+            lblStatus.Text = result.Message;
+            if (logToPublisher)
+            {
+                AppendPubLog($"[リレー疎通確認] {result.Message}");
+            }
+        }
+        finally
+        {
+            if (!IsDisposed)
+            {
+                btnProbe.Enabled = true;
+            }
+        }
+    }
 
     private void UpdatePrivacyNotes()
     {

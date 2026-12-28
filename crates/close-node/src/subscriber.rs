@@ -25,7 +25,7 @@ use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{debug, info};
 
-use crate::config::{NodeConfig, PrivacyMode};
+use crate::config::{NodeConfig, PrivacyMode, RelaySetting};
 use crate::endpoint::{
     bind_endpoint_with_signer, endpoint_has_advertised_ip_addrs, endpoint_id_to_peer_id,
     peer_id_to_endpoint_id, summarize_connection_paths,
@@ -63,10 +63,12 @@ impl SubscriberNode {
         ticket: InviteTicket,
         address_book: Option<AddressBook>,
     ) -> Result<(SubscriberHandle, broadcast::Receiver<NodeEvent>)> {
+        let config = resolve_subscriber_config(config, &ticket);
         let (endpoint, peer_signer) = bind_endpoint_with_signer(&config).await?;
         let my_peer_id = endpoint_id_to_peer_id(endpoint.id());
         let channel_id = ticket.channel_id;
         let initial_entry = ticket.initial_entry();
+        let ticket_relay_url = ticket.relay_url.clone();
 
         let children = ChildRegistry::with_video_cache_bytes(
             config.max_children,
@@ -85,6 +87,7 @@ impl SubscriberNode {
             my_peer_id,
             peer_signer,
             config: config.clone(),
+            ticket_relay_url,
             children: children.clone(),
             address_book,
             title: Arc::new(RwLock::new(ticket.title.clone().unwrap_or_default())),
@@ -180,6 +183,7 @@ struct SubscriberState {
     my_peer_id: PeerId,
     peer_signer: PeerSigner,
     config: NodeConfig,
+    ticket_relay_url: Option<String>,
     children: ChildRegistry,
     address_book: Option<AddressBook>,
     title: Arc<RwLock<String>>,
@@ -367,14 +371,49 @@ impl Drop for SubscriberHandle {
     }
 }
 
+fn resolve_subscriber_config(mut config: NodeConfig, ticket: &InviteTicket) -> NodeConfig {
+    if config.relay == RelaySetting::DefaultN0 {
+        if let Some(url) = ticket.relay_url.as_ref().filter(|s| !s.trim().is_empty()) {
+            config.relay = RelaySetting::Custom(url.clone());
+        }
+    }
+    config
+}
+
+fn build_peer_endpoint_addr(
+    peer_id: PeerId,
+    hint_relay_url: Option<&str>,
+    ticket_relay_url: Option<&str>,
+    config_relay_url: Option<&str>,
+) -> Result<EndpointAddr> {
+    let endpoint_id = peer_id_to_endpoint_id(peer_id)?;
+    let mut addr = EndpointAddr::from(endpoint_id);
+    if let Some(raw) = hint_relay_url.or(ticket_relay_url).or(config_relay_url) {
+        if let Ok(parsed) = url::Url::parse(raw.trim()) {
+            addr = addr.with_relay_url(iroh::RelayUrl::from(parsed));
+        }
+    }
+    Ok(addr)
+}
+
 async fn resolve_addr(state: &SubscriberState, peer_id: PeerId) -> Result<EndpointAddr> {
     if let Some(book) = &state.address_book {
         if let Some(addr) = book.get(peer_id).await {
             return Ok(addr);
         }
     }
-    let endpoint_id = peer_id_to_endpoint_id(peer_id)?;
-    Ok(EndpointAddr::from(endpoint_id))
+    let hint_relay = state
+        .hints
+        .read()
+        .await
+        .get(&peer_id)
+        .and_then(|h| h.relay_url.clone());
+    build_peer_endpoint_addr(
+        peer_id,
+        hint_relay.as_deref(),
+        state.ticket_relay_url.as_deref(),
+        state.config.advertised_relay_url().as_deref(),
+    )
 }
 
 async fn run_upstream_loop(
@@ -1709,5 +1748,93 @@ mod tests {
             seqs(&ro.flush_stale_at(audio_wait, base + Duration::from_millis(200))),
             vec![3]
         );
+    }
+
+    #[test]
+    fn resolve_subscriber_config_applies_ticket_relay_only_when_default_n0() {
+        let mut ticket = InviteTicket::new(ChannelId([1u8; 32]));
+        ticket.relay_url = Some("https://relay.example.com".into());
+
+        // DefaultN0 の場合はチケットの relay_url を自動適用する
+        let resolved_default = resolve_subscriber_config(
+            NodeConfig {
+                relay: RelaySetting::DefaultN0,
+                ..NodeConfig::default()
+            },
+            &ticket,
+        );
+        assert_eq!(
+            resolved_default.relay,
+            RelaySetting::Custom("https://relay.example.com".into())
+        );
+
+        // 明示的な Custom 指定は上書きしない
+        let resolved_custom = resolve_subscriber_config(
+            NodeConfig {
+                relay: RelaySetting::Custom("https://override.example.com".into()),
+                ..NodeConfig::default()
+            },
+            &ticket,
+        );
+        assert_eq!(
+            resolved_custom.relay,
+            RelaySetting::Custom("https://override.example.com".into())
+        );
+
+        // Disabled（ローカルテスト）はそのまま維持する
+        let resolved_disabled = resolve_subscriber_config(
+            NodeConfig {
+                relay: RelaySetting::Disabled,
+                ..NodeConfig::default()
+            },
+            &ticket,
+        );
+        assert_eq!(resolved_disabled.relay, RelaySetting::Disabled);
+    }
+
+    #[test]
+    fn build_peer_endpoint_addr_attaches_relay_url_in_priority_order_without_ip() {
+        let signer = PeerSigner::from_secret_bytes(PeerSigner::generate_secret_bytes());
+        let peer_id = signer.peer_id();
+
+        // hint > ticket > config の優先順
+        let a1 = build_peer_endpoint_addr(
+            peer_id,
+            Some("https://hint.example.com"),
+            Some("https://ticket.example.com"),
+            Some("https://config.example.com"),
+        )
+        .unwrap();
+        assert_eq!(
+            a1.relay_urls().map(|u| u.as_str()).collect::<Vec<_>>(),
+            vec!["https://hint.example.com/"]
+        );
+        assert!(a1.ip_addrs().next().is_none());
+
+        let a2 = build_peer_endpoint_addr(
+            peer_id,
+            None,
+            Some("https://ticket.example.com"),
+            Some("https://config.example.com"),
+        )
+        .unwrap();
+        assert_eq!(
+            a2.relay_urls().map(|u| u.as_str()).collect::<Vec<_>>(),
+            vec!["https://ticket.example.com/"]
+        );
+        assert!(a2.ip_addrs().next().is_none());
+
+        let a3 = build_peer_endpoint_addr(
+            peer_id,
+            None,
+            None,
+            Some("https://config.example.com"),
+        )
+        .unwrap();
+        assert_eq!(
+            a3.relay_urls().map(|u| u.as_str()).collect::<Vec<_>>(),
+            vec!["https://config.example.com/"]
+        );
+        assert!(a3.ip_addrs().next().is_none());
     }
 }

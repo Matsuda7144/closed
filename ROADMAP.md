@@ -89,13 +89,15 @@ OBS (RTMP) または合成映像 → Publisher → Relay A → Relay B → Viewe
 
 ---
 
-## Phase 2.5：次期優先課題（Phase 3 から前倒し）
+## Phase 2.5：次期優先課題（Phase 3 から前倒し・基本対応完了）
 
-- **プロトコル構造改善：「1 GOP = 1 QUIC ストリーム（ストリーム内チャンク署名）」への移行**
-  - 現行のミニチャンク単位ストリーム分割に伴うリオーダー上限・タイムアウト調整問題を構造的に解消
-  - 新キーフレーム到着時の `RESET_STREAM` 猶予設計（わずかな遅延子ピアの GOP 末尾欠落緩和）を含む
-- **自前 `iroh-relay`（配信者向け高帯域リレー）対応の前倒し**
-  - 公開リレー（`presets::N0`）は本番の高画質配信に不向きなため、自前リレーの構築・導入ガイドおよび設定 UI 支援を前倒しで整備
+- [x] **プロトコル構造改善：「1 Video GOP = 1 QUIC ストリーム（ストリーム内チャンク署名）」への移行**
+  - `UNI_STREAM_VIDEO_GOP = 0x03` により GOP 内の順序逆転・欠番バッファ超過・タイムアウト誤破棄を構造的に解消
+  - 受信側での厳格な先頭キーフレーム・連番・累積上限（64 MiB）検証を実装し、RFC-0001 へ反映
+- [x] **自前 `iroh-relay`（配信者向け高帯域リレー）対応の前倒し**
+  - 招待チケットおよび `PeerHint` の `relay_url` を視聴者が手動入力なしで自動適用し、`EndpointAddr::with_relay_url` で直接解決
+  - Windows UI（視聴・配信タブ）へ URL 検証＆ **「疎通確認」** ボタンを追加
+  - 構築ガイド（[SELF-HOSTED-RELAY.md](docs/guides/SELF-HOSTED-RELAY.md)）と Docker Compose テンプレート（[deploy/self-hosted-relay/](deploy/self-hosted-relay/)）を整備
 
 ---
 

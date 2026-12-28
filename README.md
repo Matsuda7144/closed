@@ -20,7 +20,7 @@
 1. **ポート開放不要（Zero Port-Forwarding）**  
    `iroh` / QUIC による UDP ホールパンチングと暗号化ブラインドリレーの自動フォールバックを標準装備。CGNAT や MAP-E / DS-Lite 環境でも設定なしで配信・中継できます。
 2. **低遅延（Low Latency）**  
-   `Track / Group (GOP) / Object` モデルで GOP ごとに QUIC 単方向ストリームを分離し、Head-of-Line Blocking を解消。回線輻輳時は新キーフレーム到達時点で旧 GOP を即 `RESET_STREAM` し、最新映像へ追従します。
+   `Track / Group (GOP) / Object` モデルで **1 Video GOP = 1 QUIC 単方向ストリーム（`UNI_STREAM_VIDEO_GOP`）** として配送し、GOP 内の順序保証・Head-of-Line Blocking 解消・各 60ms ミニチャンク逐次署名検証を両立。回線輻輳時や新キーフレーム到着時は旧 GOP を即 `RESET_STREAM` し、最新映像へ追従します。
 3. **高画質・コンテナ非依存（Modern Codecs）**  
    FLV 等の古いコンテナをワイヤーに流さず、`CodecConfig`＋タイムスタンプ付き生フレームオブジェクトとして配送。Enhanced RTMP v2 経由で AV1 / HEVC / VP9 / H.264、Opus / FLAC / AAC を無劣化のまま扱えます。
 4. **内蔵リアルタイムチャット（Native Chat Track）**  
@@ -114,7 +114,7 @@ dotnet test Closed.sln -c Release --no-build
 > 実 WAN 環境（`presets::N0`）を使う結合テスト `wan_relay_e2e` はデフォルトで `ignored` に設定されています。
 
 ### 運用・計測上の注意
-- **公開リレー（n0）と自前リレー**：デフォルトの公開リレー（`presets::N0`）は接続確認や小規模配信向けです。本番の高画質配信では帯域・遅延の面から**自前 `iroh-relay` の URL 指定を推奨**します（自前リレー構築支援は [ROADMAP.md](ROADMAP.md) の Phase 2.5 として前倒し予定です）。
+- **公開リレー（n0）と自前リレー**：デフォルトの公開リレー（`presets::N0`）は接続確認や小規模配信向けです。本番の高画質配信では帯域・遅延の面から**自前 `iroh-relay` の URL 指定を推奨**します（構築手順は [SELF-HOSTED-RELAY.md](docs/guides/SELF-HOSTED-RELAY.md)、Docker テンプレートは [deploy/self-hosted-relay/](deploy/self-hosted-relay/)）。UI の **「疎通確認」** ボタンから設定を事前検証できます。
 - **遅延指標の意味**：CLI やテスト出力の `net_latency` / `gop_latencies_ms` は **`Group` の送出時刻から受信・署名検証完了までのネットワーク伝送遅延**です。カメラ・OBS エンコード・プレイヤー描画までを含むエンドツーエンド遅延ではありません。
 
 ---
@@ -122,6 +122,7 @@ dotnet test Closed.sln -c Release --no-build
 ## ドキュメント一覧
 
 - ロードマップ: [ROADMAP.md](ROADMAP.md)
+- 自前 `iroh-relay` 構築ガイド: [SELF-HOSTED-RELAY.md](docs/guides/SELF-HOSTED-RELAY.md)（テンプレート: [deploy/self-hosted-relay/](deploy/self-hosted-relay/)）
 - プロトコル仕様ドラフト: [RFC-0001-CLOSE-PROTOCOL-V1.md](docs/rfcs/RFC-0001-CLOSE-PROTOCOL-V1.md)
 - ハイブリッド境界設計: [HYBRID-BOUNDARY.md](docs/architecture/HYBRID-BOUNDARY.md)
 - 設計判断記録（ADR）:
